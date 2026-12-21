@@ -8,11 +8,21 @@ import { Archive, Ban, Loader2, RotateCcw, Save, ShieldAlert, ShieldCheck, Shiel
 import { db, functions } from '@/lib/firebase';
 import { collection, deleteField, doc, getDoc, getDocs, runTransaction, setDoc, updateDoc } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { CLOSING_KANJI_SEASON, getClosingSeasonBadgeFields, getKanjiSeasonBadges, getPublicKanjiRankingName, hasActiveKanjiSeasonActivity, KanjiSeasonArchive, NEXT_KANJI_SEASON_NUMBER } from '@/lib/kanjiSeasons';
+import { CLOSING_KANJI_SEASON, getClosingSeasonBadgeFields, getKanjiSeasonArchiveDocId, getKanjiSeasonBadges, getPublicKanjiRankingName, hasActiveKanjiSeasonActivity, KanjiSeasonArchive, NEXT_KANJI_SEASON_NUMBER } from '@/lib/kanjiSeasons';
+import {
+  calculateStudentGrade,
+  formatAcademicBadgeLabel,
+  formatGradeLabel,
+  kanjiBattleLeaderboardDocId,
+  kanjiLeaderboardDocId,
+  resolveEffectiveAcademicProfile,
+} from '@/lib/academicGrade';
+import { useAuth } from '@/contexts/AuthContext';
 
 interface KanjiUsersTabProps {
   users: any[];
   loading: boolean;
+  selectedGrade?: number;
   refreshUsers: () => void;
   setMessage: (v: string) => void;
 }
@@ -85,7 +95,11 @@ function getKanjiTitle(level: number) {
 }
 
 function buildSeasonArchive(users: any[], battleRankings: any[], archivedAt: string) {
-  const participants = users.filter((user) => hasActiveKanjiSeasonActivity(user));
+  const participants = users.filter(
+    (user) =>
+      resolveEffectiveAcademicProfile(user, user.email).roleCategory !== 'teacher' &&
+      hasActiveKanjiSeasonActivity(user),
+  );
   const topXpRankings = participants
     .map((user) => ({
       uid: user.docId,
@@ -130,12 +144,25 @@ function buildSeasonArchive(users: any[], battleRankings: any[], archivedAt: str
   };
 }
 
-export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage }: KanjiUsersTabProps) {
+export default function KanjiUsersTab({ users, loading, selectedGrade = 1, refreshUsers, setMessage }: KanjiUsersTabProps) {
+  const { academicYear } = useAuth();
   const [editingStats, setEditingStats] = useState<Record<string, { xp: string; totalScore: string }>>({});
   const [seasonBusy, setSeasonBusy] = useState(false);
+  const [showTeachers, setShowTeachers] = useState(false);
+
+  const visibleUsers = React.useMemo(
+    () =>
+      users.filter((u) => {
+        const profile = resolveEffectiveAcademicProfile(u, u.email);
+        if (profile.roleCategory === 'teacher') return showTeachers;
+        return calculateStudentGrade(profile.cohortYear, academicYear) === selectedGrade;
+      }),
+    [users, academicYear, selectedGrade, showTeachers],
+  );
+  const archiveDocId = getKanjiSeasonArchiveDocId(CLOSING_KANJI_SEASON, selectedGrade);
 
   const readSeasonArchive = async (): Promise<KanjiSeasonArchive | null> => {
-    const archiveRef = doc(db, 'leaderboards', CLOSING_KANJI_SEASON.archiveDocumentId);
+    const archiveRef = doc(db, 'leaderboards', archiveDocId);
     const existing = await getDoc(archiveRef);
     if (existing.exists()) {
       const archive = existing.data() as KanjiSeasonArchive;
@@ -148,13 +175,19 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
   };
 
   const loadOrCreateSeasonArchive = async (): Promise<KanjiSeasonArchive> => {
-    const archiveRef = doc(db, 'leaderboards', CLOSING_KANJI_SEASON.archiveDocumentId);
+    const archiveRef = doc(db, 'leaderboards', archiveDocId);
     const existing = await readSeasonArchive();
     if (existing) return existing;
 
     const usersSnap = await getDocs(collection(db, 'users'));
-    const currentUsers = usersSnap.docs.map((userDoc) => ({ docId: userDoc.id, ...userDoc.data() }));
-    const battleSnap = await getDoc(doc(db, 'leaderboards', 'kanjiBattle'));
+    const currentUsers = usersSnap.docs
+      .map((userDoc) => ({ docId: userDoc.id, ...userDoc.data() } as any))
+      .filter((u) => {
+        const profile = resolveEffectiveAcademicProfile(u, u.email);
+        if (profile.roleCategory === 'teacher') return false;
+        return calculateStudentGrade(profile.cohortYear, academicYear) === selectedGrade;
+      });
+    const battleSnap = await getDoc(doc(db, 'leaderboards', kanjiBattleLeaderboardDocId(selectedGrade)));
     const battleRankings = battleSnap.exists() && Array.isArray(battleSnap.data().rankings) ? battleSnap.data().rankings : [];
     const archive = buildSeasonArchive(currentUsers, battleRankings, new Date().toISOString());
 
@@ -219,12 +252,21 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
       const userRef = doc(db, 'users', uid);
       await updateDoc(userRef, KANJI_DATA_FIELDS);
 
-      const lbRef = doc(db, 'leaderboards', 'kanji');
-      const lbSnap = await getDoc(lbRef);
+      const lbRef = doc(db, 'leaderboards', kanjiLeaderboardDocId(selectedGrade));
+      const battleLbRef = doc(db, 'leaderboards', kanjiBattleLeaderboardDocId(selectedGrade));
+      const [lbSnap, battleLbSnap] = await Promise.all([getDoc(lbRef), getDoc(battleLbRef)]);
       if (lbSnap.exists()) {
         const rankings = lbSnap.data().rankings || [];
         const newRankings = rankings.filter((r: any) => r.uid !== uid);
         await updateDoc(lbRef, { rankings: newRankings });
+      }
+      if (battleLbSnap.exists()) {
+        const battleRankings = battleLbSnap.data().rankings || [];
+        if (Array.isArray(battleRankings) && battleRankings.some((r: any) => r.uid === uid)) {
+          await updateDoc(battleLbRef, {
+            rankings: battleRankings.filter((r: any) => r.uid !== uid),
+          });
+        }
       }
 
       await refreshUsers();
@@ -266,10 +308,12 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
         kanjiIcon: '📜',
       });
 
-      const lbRef = doc(db, 'leaderboards', 'kanji');
+      const lbRef = doc(db, 'leaderboards', kanjiLeaderboardDocId(selectedGrade));
       const lbSnap = await getDoc(lbRef);
       const currentRankings = lbSnap.exists() ? (lbSnap.data().rankings || []) : [];
       const targetUser = users.find((u) => u.docId === uid) || {};
+      const isTeacherTarget =
+        resolveEffectiveAcademicProfile(targetUser, targetUser.email).roleCategory === 'teacher';
       const badges = getKanjiSeasonBadges(targetUser);
       const latestBadge = badges[0] || null;
       const entry = {
@@ -283,10 +327,14 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
         certified: badges.length > 0,
         badgeImageUrl: latestBadge?.badgeImageUrl || null,
       };
-      const nextRankings = [
-        ...currentRankings.filter((ranking: any) => ranking.uid !== uid),
-        entry,
-      ].sort((a: any, b: any) => {
+      const nextRankings = (
+        isTeacherTarget
+          ? currentRankings.filter((ranking: any) => ranking.uid !== uid)
+          : [
+              ...currentRankings.filter((ranking: any) => ranking.uid !== uid),
+              entry,
+            ]
+      ).sort((a: any, b: any) => {
         if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
         return b.xp - a.xp;
       }).slice(0, 40);
@@ -389,15 +437,17 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
           seasonNumber: number;
           certificationLevel: number;
           badgeImageUrl: string;
+          grade: number;
         },
         { alreadyCompleted?: boolean; resetUserCount: number; certifiedCount: number }
       >(functions, 'adminResetAllKanjiData');
       const response = await resetKanjiSeasonFn({
-        archiveDocumentId: CLOSING_KANJI_SEASON.archiveDocumentId,
+        archiveDocumentId: archiveDocId,
         seasonId: CLOSING_KANJI_SEASON.id,
         seasonNumber: CLOSING_KANJI_SEASON.number,
         certificationLevel: CLOSING_KANJI_SEASON.certificationLevel,
         badgeImageUrl: CLOSING_KANJI_SEASON.badgeImageUrl,
+        grade: selectedGrade,
       });
 
       if (response.data.alreadyCompleted) {
@@ -420,10 +470,18 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
       <CardHeader>
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
           <div>
-            <CardTitle className="text-orange-950">ユーザー管理（漢字データ・認証状態）</CardTitle>
+            <CardTitle className="text-orange-950">ユーザー管理（{formatGradeLabel(selectedGrade)}・漢字データ・認証状態）</CardTitle>
             <CardDescription className="mr-4">
               シーズンごとの記録とバッジを残しつつ、数学データを保持したまま漢字スコアや認証状態を管理できます。
             </CardDescription>
+            <label className="mt-2 inline-flex items-center gap-1.5 text-xs font-bold text-orange-900/80 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showTeachers}
+                onChange={(e) => setShowTeachers(e.target.checked)}
+              />
+              教員アカウントも表示する
+            </label>
           </div>
           <div className="flex flex-col gap-2 sm:flex-row lg:flex-shrink-0">
             <Button
@@ -450,13 +508,13 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
           <div className="flex items-center justify-center p-8">
             <Loader2 className="w-6 h-6 animate-spin text-orange-400" />
           </div>
-        ) : users.length === 0 ? (
+        ) : visibleUsers.length === 0 ? (
           <div className="text-center p-8 text-orange-900/40">
-            登録ユーザーがいません。
+            対象学年の登録ユーザーがいません。
           </div>
         ) : (
           <div className="space-y-4">
-            {users.map((user) => {
+            {visibleUsers.map((user) => {
               const kanjiXp = user.kanjiXp || 0;
               const kanjiLevel = user.kanjiLevel || 1;
               const kanjiTotalScore = user.kanjiTotalScore || 0;
@@ -480,6 +538,21 @@ export default function KanjiUsersTab({ users, loading, refreshUsers, setMessage
                           Season {badge.seasonNumber} 認証
                         </span>
                       ))}
+                      {(() => {
+                        const academic = resolveEffectiveAcademicProfile(user, user.email);
+                        const label = formatAcademicBadgeLabel(academic, academicYear);
+                        return (
+                          <span
+                            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              academic.roleCategory === 'teacher'
+                                ? 'bg-purple-100 text-purple-800'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {label}
+                          </span>
+                        );
+                      })()}
                       <span className="text-[10px] bg-gray-100 text-gray-500 px-2 py-0.5 rounded font-mono">
                         UID: {user.docId}
                       </span>

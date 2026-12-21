@@ -4,6 +4,7 @@ import React from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Loader2, RefreshCw, Swords, Trophy } from 'lucide-react';
+import { formatGradeLabel, normalizeUnitGrade } from '@/lib/academicGrade';
 
 interface BattleResult {
   uid: string;
@@ -20,6 +21,7 @@ interface BattleResult {
 interface KanjiBattleHistoryTabProps {
   battles: any[];
   loading: boolean;
+  selectedGrade?: number;
   onRefresh: () => void;
 }
 
@@ -38,7 +40,8 @@ function getSortedResults(results: Record<string, BattleResult> | undefined) {
   });
 }
 
-export default function KanjiBattleHistoryTab({ battles, loading, onRefresh }: KanjiBattleHistoryTabProps) {
+export default function KanjiBattleHistoryTab({ battles, loading, selectedGrade = 1, onRefresh }: KanjiBattleHistoryTabProps) {
+  const visibleBattles = battles.filter((b) => normalizeUnitGrade(b.grade, 1) === selectedGrade);
   return (
     <Card className="border-t-4 border-t-orange-500 shadow-sm mt-4 font-serif">
       <CardHeader>
@@ -63,13 +66,13 @@ export default function KanjiBattleHistoryTab({ battles, loading, onRefresh }: K
           <div className="flex items-center justify-center p-8">
             <Loader2 className="w-6 h-6 animate-spin text-orange-400" />
           </div>
-        ) : battles.length === 0 ? (
+        ) : visibleBattles.length === 0 ? (
           <div className="rounded-xl border border-dashed border-orange-200 bg-white/70 p-8 text-center text-sm font-bold text-orange-900/50">
-            確定済みの対戦履歴がありません。
+            {formatGradeLabel(selectedGrade)}の確定済み対戦履歴がありません。
           </div>
         ) : (
           <div className="space-y-4">
-            {battles.map((battle) => {
+            {visibleBattles.map((battle) => {
               const results = getSortedResults(battle.results);
               const winner = results.find((result) => !result.abandoned);
 

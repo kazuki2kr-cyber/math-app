@@ -5,16 +5,19 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Database } from 'lucide-react';
+import { formatGradeLabel, JUNIOR_HIGH_GRADES } from '@/lib/academicGrade';
 
 interface ImportTabProps {
   loading: boolean;
   importSubject: string;
   setImportSubject: (v: string) => void;
+  importGrade: number;
+  setImportGrade: (v: number) => void;
   onFileUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onDownloadTemplate: () => void;
 }
 
-export default function ImportTab({ loading, importSubject, setImportSubject, onFileUpload, onDownloadTemplate }: ImportTabProps) {
+export default function ImportTab({ loading, importSubject, setImportSubject, importGrade, setImportGrade, onFileUpload, onDownloadTemplate }: ImportTabProps) {
   return (
     <Card className="border-t-4 border-t-primary shadow-sm mt-4">
       <CardHeader>
@@ -24,22 +27,39 @@ export default function ImportTab({ loading, importSubject, setImportSubject, on
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex flex-col gap-2 mb-4 bg-gray-50 border p-4 rounded-xl">
-          <label className="text-sm font-bold text-gray-700 flex items-center">
-            <Database className="w-4 h-4 mr-1" />
-            対象教科の選択
-          </label>
-          <select
-            value={importSubject}
-            onChange={(e) => setImportSubject(e.target.value)}
-            className="text-sm border border-gray-300 rounded-md px-3 py-2 bg-white font-medium focus:border-primary outline-none"
-          >
-            <option value="math">数学甲</option>
-            <option value="math_b">数学乙</option>
-          </select>
-          <p className="text-xs text-muted-foreground mt-1">
-            ※アップロードするCSVデータすべてにこの教科が設定されます。CSVにsubject列がある場合は、選択した教科と一致することを確認します。
-          </p>
+        <div className="grid gap-4 sm:grid-cols-2 mb-4 bg-gray-50 border p-4 rounded-xl">
+          <div className="flex flex-col gap-2">
+            <label className="text-sm font-bold text-gray-700 flex items-center">
+              <Database className="w-4 h-4 mr-1" />
+              対象教科の選択
+            </label>
+            <select
+              value={importSubject}
+              onChange={(e) => setImportSubject(e.target.value)}
+              className="text-sm border border-gray-300 rounded-md px-3 py-2 bg-white font-medium focus:border-primary outline-none"
+            >
+              <option value="math">数学甲</option>
+              <option value="math_b">数学乙</option>
+            </select>
+            <p className="text-xs text-muted-foreground mt-1">
+              ※CSVにsubject列がある場合は、選択した教科と一致することを確認します。
+            </p>
+          </div>
+          <div className="flex flex-col gap-2">
+            <label className="text-sm font-bold text-gray-700">対象学年</label>
+            <select
+              value={importGrade}
+              onChange={(e) => setImportGrade(Number(e.target.value))}
+              className="text-sm border border-gray-300 rounded-md px-3 py-2 bg-white font-medium focus:border-primary outline-none"
+            >
+              {JUNIOR_HIGH_GRADES.map((g) => (
+                <option key={g} value={g}>{formatGradeLabel(g)}</option>
+              ))}
+            </select>
+            <p className="text-xs text-muted-foreground mt-1">
+              ※中2以降は単元IDに自動で <code>g2__</code> 等が付き、他学年と衝突しません。
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-col sm:flex-row gap-4">

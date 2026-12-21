@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Printer, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { MathDisplay } from '@/components/MathDisplay';
@@ -75,7 +75,7 @@ function weightedAverage(
   return units.reduce((sum, unit) => sum + selector(unit) * Number(unit.totals?.totalAttempts || 0), 0) / totalWeight;
 }
 
-export default function PublicAnalyticsReportPanel() {
+export default function PublicAnalyticsReportPanel({ grade = 1 }: { grade?: number }) {
   const [overview, setOverview] = useState<PublicAnalyticsReportOverviewDoc | null>(null);
   const [trends, setTrends] = useState<PublicAnalyticsReportTrendDoc | null>(null);
   const [categories, setCategories] = useState<PublicAnalyticsReportCategoryDoc[]>([]);
@@ -84,6 +84,7 @@ export default function PublicAnalyticsReportPanel() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const loadedGradeRef = useRef<number>(grade);
 
   const selectedCategory = categories.find((category) => category.categoryKey === selectedCategoryKey) || null;
   const thresholds = overview?.privacy?.thresholds;
@@ -169,10 +170,10 @@ export default function PublicAnalyticsReportPanel() {
     setMessage(null);
     try {
       const [overviewDoc, trendDoc, categoryDocs, unitDocs] = await Promise.all([
-        fetchPublicAnalyticsReportOverview(),
-        fetchPublicAnalyticsReportTrends(),
-        fetchPublicAnalyticsReportCategories(),
-        fetchPublicAnalyticsReportUnits(),
+        fetchPublicAnalyticsReportOverview(grade),
+        fetchPublicAnalyticsReportTrends(grade),
+        fetchPublicAnalyticsReportCategories(grade),
+        fetchPublicAnalyticsReportUnits(grade),
       ]);
 
       setOverview(overviewDoc);
@@ -180,12 +181,13 @@ export default function PublicAnalyticsReportPanel() {
       setUnits(unitDocs);
 
       if (categoryKey !== 'all') {
-        const categoryTrend = await fetchPublicAnalyticsReportCategoryTrends(categoryKey);
+        const categoryTrend = await fetchPublicAnalyticsReportCategoryTrends(categoryKey, grade);
         setTrends(categoryTrend || { days: [] });
       } else {
         setTrends(trendDoc);
       }
 
+      loadedGradeRef.current = grade;
       setLoaded(true);
     } catch (error) {
       console.error('Failed to load public analytics report docs', error);
@@ -195,17 +197,25 @@ export default function PublicAnalyticsReportPanel() {
     }
   };
 
+  useEffect(() => {
+    if (loaded && loadedGradeRef.current !== grade) {
+      loadedGradeRef.current = grade;
+      setSelectedCategoryKey('all');
+      void loadReport('all');
+    }
+  }, [grade, loaded]);
+
   const handleCategoryChange = async (categoryKey: string) => {
     setSelectedCategoryKey(categoryKey);
     if (!loaded) return;
 
     if (categoryKey === 'all') {
-      const trendDoc = await fetchPublicAnalyticsReportTrends();
+      const trendDoc = await fetchPublicAnalyticsReportTrends(grade);
       setTrends(trendDoc);
       return;
     }
 
-    const categoryTrend = await fetchPublicAnalyticsReportCategoryTrends(categoryKey);
+    const categoryTrend = await fetchPublicAnalyticsReportCategoryTrends(categoryKey, grade);
     setTrends(categoryTrend || { days: [] });
   };
 

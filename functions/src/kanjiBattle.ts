@@ -4,6 +4,12 @@ import { getFunctions } from 'firebase-admin/functions';
 import { createHash } from 'crypto';
 import { ALL_KANJI_UNIT_ID, selectPoolQuestions } from './kanjiBattlePool';
 import { answer, advance, BattleStateError, DISCONNECT_GRACE_MS, join, KanjiRoom, leave, member, members, ROOM_TTL_MS, start, touch } from './kanjiBattleState';
+import {
+  calculateStudentGrade,
+  normalizeAcademicYear,
+  normalizeUnitGrade,
+  resolveEffectiveAcademicProfile,
+} from './academicGrade';
 
 type Room = KanjiRoom & { presence?: Record<string, Record<string, { connected: boolean; at: number }>> };
 const region = functions.region('us-central1');
@@ -18,11 +24,20 @@ async function access(context: functions.https.CallableContext) {
   if (!(token.admin === true || token.appAccess === true || String(token.email || '').toLowerCase().endsWith('@shibaurafzk.com'))) {
     throw new functions.https.HttpsError('permission-denied', '利用権限がありません。');
   }
-  const snap = await admin.firestore().doc(`users/${uid}`).get();
+  const [snap, academicSnap] = await Promise.all([
+    admin.firestore().doc(`users/${uid}`).get(),
+    admin.firestore().doc('config/academic').get(),
+  ]);
   const profile = snap.data();
   if (profile?.kanjiAccessGranted !== true || profile?.kanjiAccessBlocked === true) throw new functions.https.HttpsError('permission-denied', '漢字モードの利用権限がありません。');
+  const currentAcademicYear = normalizeAcademicYear(
+    academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+  );
+  const academic = resolveEffectiveAcademicProfile(profile, token.email);
+  const isTeacher = academic.roleCategory === 'teacher';
+  const studentGrade = calculateStudentGrade(academic.cohortYear, currentAcademicYear);
   const name = String(profile?.displayName || profile?.name || token.name || 'Player').slice(0, 40);
-  return { uid, name: name.includes('@') ? 'Player' : name };
+  return { uid, name: name.includes('@') ? 'Player' : name, isTeacher, studentGrade };
 }
 export async function mutateKanjiRoom(id: string, change: (room: Room) => Room): Promise<Room> {
   try {
@@ -53,14 +68,20 @@ export async function mutateKanjiRoom(id: string, change: (room: Room) => Room):
 }
 
 export const createKanjiBattleRoom = region.https.onCall(async (data, context) => {
-  const { uid, name } = await access(context);
+  const { uid, name, isTeacher, studentGrade } = await access(context);
   if (typeof data?.requestId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(data.requestId) || typeof data?.unitId !== 'string' || !/^[^/.#$\[\]]{1,120}$/.test(data.unitId)) {
     throw new functions.https.HttpsError('invalid-argument', '作成情報が不正です。');
   }
-  const pool = data.unitId === ALL_KANJI_UNIT_ID ? await selectPoolQuestions() : undefined;
-  const unit = pool ? { title: '全単元出題（ランダム10問）', subject: 'kanji', baseSubject: '漢字', questions: Array(10) }
+  const roomGrade = isTeacher
+    ? normalizeUnitGrade(data?.grade, 1)
+    : normalizeUnitGrade(studentGrade, 1);
+  const pool = data.unitId === ALL_KANJI_UNIT_ID ? await selectPoolQuestions(roomGrade) : undefined;
+  const unit = pool ? { title: '全単元出題（ランダム10問）', subject: 'kanji', baseSubject: '漢字', grade: roomGrade, questions: Array(10) }
     : (await admin.firestore().doc(`units/${data.unitId}`).get()).data();
   if (!unit || ![unit.subject, unit.baseSubject].some(s => s === 'kanji' || s === '漢字')) throw new functions.https.HttpsError('failed-precondition', '漢字単元を選択してください。');
+  if (normalizeUnitGrade(unit.grade, 1) !== roomGrade) {
+    throw new functions.https.HttpsError('failed-precondition', '対象学年の漢字単元を選択してください。');
+  }
   const questionCount = Array.isArray(unit.questions) && unit.questions.length
     ? unit.questions.length : (await admin.firestore().collection(`units/${data.unitId}/questions`).limit(10).get()).size;
   if (questionCount < 10) throw new functions.https.HttpsError('failed-precondition', '10問以上ある単元を選択してください。');
@@ -77,6 +98,7 @@ export const createKanjiBattleRoom = region.https.onCall(async (data, context) =
       if (existing) return undefined;
       return {
         schemaVersion: 2, matchId, unitId: data.unitId, unitTitle: String(unit.title || '漢字').slice(0, 120),
+        grade: roomGrade,
         ...(pool || {}),
         hostUid: uid, status: 'waiting', phase: 'waiting', version: 1,
         createdAt: now, updatedAt: now, expiresAt: now + ROOM_TTL_MS,
@@ -90,9 +112,15 @@ export const createKanjiBattleRoom = region.https.onCall(async (data, context) =
 });
 
 export const joinKanjiBattleRoom = region.https.onCall(async (data, context) => {
-  const { uid, name } = await access(context);
+  const { uid, name, isTeacher, studentGrade } = await access(context);
   const id = parseId(data?.roomId);
-  await mutateKanjiRoom(id, r => join(r, uid, name, Date.now()));
+  await mutateKanjiRoom(id, r => {
+    const roomGrade = normalizeUnitGrade(r.grade, 1);
+    if (!isTeacher && studentGrade !== null && roomGrade !== studentGrade) {
+      throw new BattleStateError('他の学年の対戦ルームには参加できません。');
+    }
+    return join(r, uid, name, Date.now());
+  });
   return { roomId: id };
 });
 export const leaveKanjiBattleRoom = region.https.onCall(async (data, context) => {
@@ -174,7 +202,7 @@ export const syncKanjiBattleRoom = region.runWith({ failurePolicy: true }).datab
     const listed = latest && latest.status === 'waiting' && latest.phase === 'waiting' && latest.expiresAt > Date.now() && members(latest).length < 4;
     return listed ? {
       version, listedAt: latest.createdAt, hostName: latest.participants[latest.hostUid]?.name || 'Player',
-      unitTitle: latest.unitTitle, participantCount: members(latest).length, maxPlayers: 4, expiresAt: latest.expiresAt,
+      unitTitle: latest.unitTitle, grade: normalizeUnitGrade(latest.grade, 1), participantCount: members(latest).length, maxPlayers: 4, expiresAt: latest.expiresAt,
     } : { version, listedAt: 0, expiresAt: latest?.expiresAt || Date.now() };
   });
   if (!after || ['completed', 'cancelled'].includes(after.status)) return;

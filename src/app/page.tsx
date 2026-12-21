@@ -22,6 +22,13 @@ import { buildLearningProgressReport, getLearningProgressReadiness, getLearningU
 import { UserAvatarIcon } from '@/components/UserAvatarIcon';
 import { getUnlockedRewardIcons, type UnlockedRewardIcon } from '@/lib/rewardIcons';
 import { normalizeMathSubject } from '@/lib/mathSubjects';
+import {
+  formatGradeLabel,
+  JUNIOR_HIGH_GRADES,
+  normalizeUnitGrade,
+  overallLeaderboardDocId,
+  TEACHER_PREVIEW_GRADE_STORAGE_KEY,
+} from '@/lib/academicGrade';
 
 interface Unit extends DashboardUnit {
   id: string;
@@ -64,7 +71,7 @@ interface UserProfileData {
   unlockedRewardIcons: UnlockedRewardIcon[];
 }
 
-const UNITS_CACHE_KEY = 'math_units_cache_v4';
+const UNITS_CACHE_KEY = 'math_units_cache_v5';
 const UNITS_CACHE_EXPIRY_MS = 24 * 60 * 60 * 1000;
 const DRILL_DATA_CACHE_PREFIX = 'math_drill_data_cache_v1:';
 
@@ -76,8 +83,29 @@ function clearDrillDataCache() {
 }
 
 export default function Home() {
-  const { user, isAdmin, logout, agreeToTerms } = useAuth();
-  const [units, setUnits] = useState<Unit[]>([]);
+  const { user, isAdmin, studentGrade, isTeacher, logout, agreeToTerms } = useAuth();
+  const [allMathUnits, setAllMathUnits] = useState<Unit[]>([]);
+  const [teacherPreviewGrade, setTeacherPreviewGrade] = useState<number>(1);
+  const [selectedReviewGrade, setSelectedReviewGrade] = useState<number | null>(null);
+  const ownGrade = isTeacher ? teacherPreviewGrade : normalizeUnitGrade(studentGrade ?? 1, 1);
+  const reviewableGrades = useMemo(() => {
+    if (isTeacher || ownGrade <= 1) return [];
+    const available = new Set(allMathUnits.map(unit => normalizeUnitGrade(unit.grade, 1)));
+    const grades: number[] = [];
+    for (let g = ownGrade - 1; g >= 1; g--) {
+      if (available.has(g)) grades.push(g);
+    }
+    return grades;
+  }, [allMathUnits, isTeacher, ownGrade]);
+  const activeViewGrade =
+    !isTeacher && selectedReviewGrade !== null && reviewableGrades.includes(selectedReviewGrade)
+      ? selectedReviewGrade
+      : ownGrade;
+  const isReviewTab = !isTeacher && activeViewGrade < ownGrade;
+  const units = useMemo(
+    () => allMathUnits.filter(unit => normalizeUnitGrade(unit.grade, 1) === activeViewGrade),
+    [allMathUnits, activeViewGrade],
+  );
   const [selectedSubject, setSelectedSubject] = useState<'数学甲' | '数学乙'>('数学甲');
   const [selectedCategoryOverride, setSelectedCategoryOverride] = useState<string | null>(null);
   const availableCategories = useMemo(() => Array.from(new Set(units
@@ -87,6 +115,25 @@ export default function Home() {
   const selectedCategory = selectedCategoryOverride && (selectedCategoryOverride === 'all' || availableCategories.includes(selectedCategoryOverride))
     ? selectedCategoryOverride
     : availableCategories.at(-1) || 'all';
+
+  useEffect(() => {
+    if (!isTeacher || typeof window === 'undefined') return;
+    const saved = Number(sessionStorage.getItem(TEACHER_PREVIEW_GRADE_STORAGE_KEY));
+    if (Number.isInteger(saved) && saved >= 1 && saved <= 6) {
+      setTeacherPreviewGrade(saved);
+    }
+  }, [isTeacher]);
+
+  const handleTeacherPreviewGradeChange = (nextGrade: number) => {
+    setTeacherPreviewGrade(nextGrade);
+    setSelectedCategoryOverride(null);
+    setShowRanking(false);
+    setOverallRanking([]);
+    setMyRankInfo(null);
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(TEACHER_PREVIEW_GRADE_STORAGE_KEY, String(nextGrade));
+    }
+  };
   const [scores, setScores] = useState<Record<string, Score>>({});
   const [overallRanking, setOverallRanking] = useState<OverallRank[]>([]);
   const [showMoreRanking, setShowMoreRanking] = useState(false);
@@ -224,7 +271,12 @@ export default function Home() {
             unlockedRewardIcons: getUnlockedRewardIcons(ud.unlockedIcons),
           });
           setLearningProgressReady(
-            getLearningProgressReadiness(buildLearningProgressReport(soloUnitsData, ud)).ready,
+            getLearningProgressReadiness(
+              buildLearningProgressReport(
+                soloUnitsData.filter(u => normalizeUnitGrade(u.grade, 1) === ownGrade),
+                ud,
+              ),
+            ).ready,
           );
         }
 
@@ -239,7 +291,7 @@ export default function Home() {
           return a.title.localeCompare(b.title, 'ja', { numeric: true });
         });
 
-        setUnits(soloUnitsData);
+        setAllMathUnits(soloUnitsData);
 
         setScores(newScores);
       } catch (err) {
@@ -251,7 +303,7 @@ export default function Home() {
     }
 
     fetchData();
-  }, [user, unitsRefreshToken]);
+  }, [user, unitsRefreshToken, ownGrade]);
 
   const startDrill = (unitId: string) => {
     router.push(`/drill/${unitId}`);
@@ -284,7 +336,7 @@ export default function Home() {
     if (!user) return;
     setRankingLoading(true);
     try {
-      const leaderboardSnap = await getDoc(doc(db, 'leaderboards', 'overall'));
+      const leaderboardSnap = await getDoc(doc(db, 'leaderboards', overallLeaderboardDocId(ownGrade)));
       if (leaderboardSnap.exists()) {
         const data = leaderboardSnap.data();
         const rankings: OverallRank[] = (data.rankings || []).map((r: any) => ({
@@ -316,7 +368,9 @@ export default function Home() {
           setMyRankInfo({ rank: myIndex + 1, data: rankings[myIndex] });
         } else {
           // 圏外（41位以下）の場合
-          const calculatedTotalScore = Object.values(scores).reduce((acc, s) => acc + (s.maxScore || 0), 0);
+          const calculatedTotalScore = allMathUnits
+            .filter(unit => normalizeUnitGrade(unit.grade, 1) === ownGrade)
+            .reduce((acc, unit) => acc + (scores[unit.id]?.maxScore || 0), 0);
           setMyRankInfo({
             rank: 41, // 41位以下のフラグとして使用
             data: {
@@ -608,8 +662,78 @@ export default function Home() {
               </section>
             </div>
 
+            {/* Teacher Preview Grade Switcher */}
+            {isTeacher && (
+              <div className="lg:col-span-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-purple-200 bg-purple-50/80 px-5 py-3 shadow-sm">
+                <div className="text-sm font-bold text-purple-900">
+                  教員プレビューモード（生徒ランキング・学習統計には集計されません）
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-purple-800">表示学年:</span>
+                  {JUNIOR_HIGH_GRADES.map((g) => (
+                    <Button
+                      key={g}
+                      type="button"
+                      size="sm"
+                      variant={teacherPreviewGrade === g ? 'default' : 'outline'}
+                      onClick={() => handleTeacherPreviewGradeChange(g)}
+                      className={
+                        teacherPreviewGrade === g
+                          ? 'bg-purple-700 hover:bg-purple-800 text-white font-bold'
+                          : 'border-purple-200 bg-white text-purple-800 font-bold'
+                      }
+                    >
+                      {formatGradeLabel(g)}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Units List (Left/Top) */}
             <div className="lg:col-span-2 space-y-6">
+              {!isTeacher && reviewableGrades.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-primary/15 bg-white p-3 shadow-sm">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={selectedReviewGrade === null ? 'default' : 'outline'}
+                    onClick={() => {
+                      setSelectedReviewGrade(null);
+                      setSelectedCategoryOverride(null);
+                    }}
+                    className="font-bold"
+                  >
+                    {formatGradeLabel(ownGrade)}の学習
+                  </Button>
+                  {reviewableGrades.map((g) => (
+                    <Button
+                      key={g}
+                      type="button"
+                      size="sm"
+                      variant={selectedReviewGrade === g ? 'default' : 'outline'}
+                      onClick={() => {
+                        setSelectedReviewGrade(g);
+                        setSelectedCategoryOverride(null);
+                      }}
+                      className={
+                        selectedReviewGrade === g
+                          ? 'bg-amber-600 hover:bg-amber-700 text-white font-bold'
+                          : 'border-amber-200 text-amber-800 hover:bg-amber-50 font-bold'
+                      }
+                    >
+                      復習（{formatGradeLabel(g)}）
+                    </Button>
+                  ))}
+                </div>
+              )}
+
+              {isReviewTab && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-bold text-amber-900">
+                  復習モード（{formatGradeLabel(activeViewGrade)}）：正誤判定と解説の確認ができます（現在の学年のランキング得点・経験値には加算されません）。
+                </div>
+              )}
+
               <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-gray-100 shadow-sm">
                 <div className="flex items-center gap-3">
                   <PlayCircle className="w-8 h-8 text-primary flex-shrink-0" />
@@ -790,10 +914,15 @@ export default function Home() {
             <div className="space-y-6">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-2xl font-extrabold text-amber-500 flex items-center gap-2">
-                    <Medal className="w-6 h-6" /> 総合ランキング
-                  </h2>
-                  <p className="text-sm text-muted-foreground mt-1 ml-8">全単元の合計スコア</p>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-2xl font-extrabold text-amber-500 flex items-center gap-2">
+                      <Medal className="w-6 h-6" /> 総合ランキング
+                    </h2>
+                    <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-800">
+                      {formatGradeLabel(ownGrade)}
+                    </span>
+                  </div>
+                  <p className="text-sm text-muted-foreground mt-1 ml-8">{formatGradeLabel(ownGrade)}の全単元の合計スコア</p>
                 </div>
               </div>
 

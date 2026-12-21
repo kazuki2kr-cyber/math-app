@@ -20,6 +20,7 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import { db } from '@/lib/firebase';
 import { getMathDashboardUnits, type DashboardUnit } from '@/lib/dashboardUnits';
+import { normalizeUnitGrade, TEACHER_PREVIEW_GRADE_STORAGE_KEY } from '@/lib/academicGrade';
 import {
   buildLearningProgressReport,
   getLearningProgressReadiness,
@@ -38,7 +39,7 @@ interface ProgressUnit extends DashboardUnit, LearningProgressUnitSource {
 type StatusFilter = 'all' | LearningStatus;
 type SortOption = 'recommendation' | 'accuracy' | 'recent' | 'attempts';
 
-const UNITS_CACHE_KEY = 'math_units_cache_v4';
+const UNITS_CACHE_KEY = 'math_units_cache_v5';
 const UNITS_CACHE_EXPIRY_MS = 24 * 60 * 60 * 1000;
 
 const STATUS_STYLES: Record<LearningStatus, string> = {
@@ -76,9 +77,9 @@ function readCachedUnits(): ProgressUnit[] | null {
   }
 }
 
-async function loadProgressUnits(): Promise<ProgressUnit[]> {
+async function loadProgressUnits(targetGrade: number): Promise<ProgressUnit[]> {
   const cached = readCachedUnits();
-  if (cached) return getMathDashboardUnits(cached);
+  if (cached) return getMathDashboardUnits(cached, targetGrade);
 
   const snapshot = await getDocs(collection(db, 'units'));
   const units = snapshot.docs.map((unitDoc) => ({
@@ -90,7 +91,7 @@ async function loadProgressUnits(): Promise<ProgressUnit[]> {
   } catch {
     // The report still works when local storage is unavailable or full.
   }
-  return getMathDashboardUnits(units);
+  return getMathDashboardUnits(units, targetGrade);
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -109,7 +110,7 @@ function formatDate(isoDate: string | null): string {
 }
 
 export default function LearningProgressPage() {
-  const { user } = useAuth();
+  const { user, studentGrade, isTeacher } = useAuth();
   const [units, setUnits] = useState<ProgressUnit[]>([]);
   const [userData, setUserData] = useState<Record<string, unknown>>({});
   const [loading, setLoading] = useState(true);
@@ -127,9 +128,16 @@ export default function LearningProgressPage() {
       setLoading(true);
       setError('');
       try {
+        const previewGrade =
+          isTeacher && typeof window !== 'undefined'
+            ? Number(sessionStorage.getItem(TEACHER_PREVIEW_GRADE_STORAGE_KEY))
+            : NaN;
+        const targetGrade = isTeacher
+          ? normalizeUnitGrade(Number.isInteger(previewGrade) ? previewGrade : 1, 1)
+          : normalizeUnitGrade(studentGrade ?? 1, 1);
         const [userSnapshot, progressUnits] = await Promise.all([
           getDoc(doc(db, 'users', uid)),
-          loadProgressUnits(),
+          loadProgressUnits(targetGrade),
         ]);
         if (cancelled) return;
         setUnits(progressUnits);
@@ -146,7 +154,7 @@ export default function LearningProgressPage() {
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, studentGrade, isTeacher]);
 
   const report = useMemo(
     () => buildLearningProgressReport(units, userData),

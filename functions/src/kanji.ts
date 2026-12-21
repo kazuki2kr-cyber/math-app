@@ -3,6 +3,14 @@ import * as admin from "firebase-admin";
 import { randomUUID } from "node:crypto";
 import { Timestamp } from "firebase-admin/firestore";
 import { publicRankingName } from "./publicRankingName";
+import {
+  calculateStudentGrade,
+  kanjiLeaderboardDocId,
+  needsAcademicProfileBackfill,
+  normalizeAcademicYear,
+  normalizeUnitGrade,
+  resolveEffectiveAcademicProfile,
+} from "./academicGrade";
 import { filterActiveQuestionsServer } from "./questionAvailability";
 import vision from "@google-cloud/vision";
 import {
@@ -198,6 +206,15 @@ export const recognizeKanjiBatch = functions
         "このユーザーは漢字モードを利用できません。"
       );
     }
+    const academicSnap = await db.doc("config/academic").get();
+    const currentAcademicYear = normalizeAcademicYear(
+      academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+    );
+    const callerEmail = typeof context.auth?.token?.email === "string"
+      ? context.auth.token.email.trim().toLowerCase()
+      : "";
+    const callerAcademic = resolveEffectiveAcademicProfile(accessData, callerEmail);
+    const callerStudentGrade = calculateStudentGrade(callerAcademic.cohortYear, currentAcademicYear);
 
     const idempotencyRef = db.doc(`kanji_ocr_attempts/${uid}_${attemptId}`);
     const claimId = randomUUID();
@@ -217,6 +234,7 @@ export const recognizeKanjiBatch = functions
 
       // 2. 単元情報の取得
       let questions: any[] = [];
+      let unitGrade = 1;
       if (unitId === 'sample-kanji-1') {
         questions = [
           { id: 'k1-1', question_text: '明日は<u>がっこう</u>に行く。', answer: '学校', options: ['学校'] },
@@ -231,6 +249,10 @@ export const recognizeKanjiBatch = functions
         const unitData = unitDoc.data()!;
         if (unitData.subject !== "kanji") {
           throw new functions.https.HttpsError("failed-precondition", "This unit is not available in kanji mode.");
+        }
+        unitGrade = normalizeUnitGrade(unitData.grade, 1);
+        if (callerAcademic.roleCategory !== "teacher" && callerStudentGrade !== null && unitGrade !== callerStudentGrade) {
+          throw new functions.https.HttpsError("permission-denied", "対象学年の漢字単元ではありません。");
         }
         let allQuestions: any[] = Array.isArray(unitData.questions) ? unitData.questions : [];
         if (allQuestions.length === 0) {
@@ -276,14 +298,14 @@ export const recognizeKanjiBatch = functions
         status: "processing",
         startedAt: Timestamp.now(),
       });
-      return { kind: "claimed" as const, questions, isFullStandardSession };
+      return { kind: "claimed" as const, questions, isFullStandardSession, unitGrade };
     });
     if (claimResult.kind === "completed") return claimResult.response;
     if (claimResult.kind === "processing") {
       throw new functions.https.HttpsError("aborted", "この提出は現在処理中です。しばらく待ってから再試行してください。");
     }
 
-    const { questions, isFullStandardSession } = claimResult;
+    const { questions, isFullStandardSession, unitGrade } = claimResult;
 
     // base64のプレフィックスを取り除く
     const base64Data = composedImageBase64.replace(/^data:image\/\w+;base64,/, "");
@@ -399,7 +421,16 @@ export const recognizeKanjiBatch = functions
     const baseTotal = correctQuestions.length * 60;
     const finalXpGain = baseTotal;
     const activeKanjiUnitSnap = await db.collection("units").where("subject", "==", "kanji").get();
-    const activeKanjiUnitIds = new Set(activeKanjiUnitSnap.docs.map((doc) => doc.id));
+    const activeKanjiUnitIds = new Set(
+      activeKanjiUnitSnap.docs
+        .filter((doc) => {
+          const raw = typeof doc.data === "function"
+            ? doc.data()
+            : (doc as unknown as Record<string, unknown>);
+          return normalizeUnitGrade(raw?.grade, 1) === unitGrade;
+        })
+        .map((doc) => doc.id)
+    );
 
     // 6. Firestore の書き込み
     let newLevel = 1;
@@ -408,6 +439,7 @@ export const recognizeKanjiBatch = functions
     let xpDetailsResult: any;
     let isLevelUp = false;
     let isHighScore = false;
+    let isTeacherAccount = false;
     let completedResponse: Record<string, unknown> | null = null;
 
     try {
@@ -423,11 +455,18 @@ export const recognizeKanjiBatch = functions
 
         let currentKanjiXp = 0;
         let existingKanjiStats: any = {};
+        const existingUserData = userSnap.exists ? userSnap.data() || {} : {};
+        const callerEmail = typeof context.auth?.token?.email === "string"
+          ? context.auth.token.email.trim().toLowerCase()
+          : "";
+        const effectiveAcademic = resolveEffectiveAcademicProfile(existingUserData, callerEmail);
+        isTeacherAccount = effectiveAcademic.roleCategory === "teacher";
 
         if (userSnap.exists) {
-          const u = userSnap.data()!;
-          currentKanjiXp = u.kanjiXp || 0;
-          existingKanjiStats = u.kanjiUnitStats ? (u.kanjiUnitStats[unitId] || {}) : {};
+          currentKanjiXp = existingUserData.kanjiXp || 0;
+          existingKanjiStats = existingUserData.kanjiUnitStats
+            ? (existingUserData.kanjiUnitStats[unitId] || {})
+            : {};
         }
 
       const existingMaxScore = existingKanjiStats.maxScore || 0;
@@ -477,6 +516,13 @@ export const recognizeKanjiBatch = functions
         kanjiUpdatedAt: Timestamp.now().toDate().toISOString(),
         kanjiIcon: "📜",
         kanjiTotalScore: recalculatedKanjiTotalScore,
+        ...(needsAcademicProfileBackfill(existingUserData, callerEmail)
+          ? {
+              roleCategory: effectiveAcademic.roleCategory,
+              entryYearCode: effectiveAcademic.entryYearCode,
+              cohortYear: effectiveAcademic.cohortYear,
+            }
+          : {}),
         kanjiUnitStats: {
           ...(userSnap.exists ? userSnap.data()!.kanjiUnitStats || {} : {}),
           [unitId]: {
@@ -523,11 +569,13 @@ export const recognizeKanjiBatch = functions
       throw error;
     }
 
-    // 7. リーダーボード
-    try {
-      await updateKanjiLeaderboard(uid, userName, "📜", newLevel, newTotalXp);
-    } catch (e) {
-      console.error("Kanji Leaderboard Update Error:", e);
+    // 7. リーダーボード（教員アカウントは除外）
+    if (!isTeacherAccount) {
+      try {
+        await updateKanjiLeaderboard(uid, userName, "📜", newLevel, newTotalXp, unitGrade);
+      } catch (e) {
+        console.error("Kanji Leaderboard Update Error:", e);
+      }
     }
 
     return completedResponse;
@@ -536,8 +584,15 @@ export const recognizeKanjiBatch = functions
 // ==========================================
 // updateKanjiLeaderboard — 漢字専用リーダーボード
 // ==========================================
-async function updateKanjiLeaderboard(uid: string, userName: string, icon: string, level: number, xp: number) {
-  const leaderboardRef = db.doc("leaderboards/kanji");
+async function updateKanjiLeaderboard(
+  uid: string,
+  userName: string,
+  icon: string,
+  level: number,
+  xp: number,
+  grade: number,
+) {
+  const leaderboardRef = db.doc(`leaderboards/${kanjiLeaderboardDocId(grade)}`);
   const userRef = db.doc(`users/${uid}`);
 
   await db.runTransaction(async (transaction) => {
@@ -547,6 +602,7 @@ async function updateKanjiLeaderboard(uid: string, userName: string, icon: strin
     ]);
     const userData = userSnap.data();
     if (!userData) return;
+    if (resolveEffectiveAcademicProfile(userData).roleCategory === "teacher") return;
 
     const totalScore = userData.kanjiTotalScore || 0;
     const storedBadges = userData.kanjiSeasonBadges && typeof userData.kanjiSeasonBadges === "object"

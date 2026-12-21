@@ -1,5 +1,6 @@
 import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
+import { analyticsServingDocId } from '@/lib/academicGrade';
 import type { CorrelationPair, OverviewMetrics, QuestionStat, StudentRank } from '@/lib/analytics';
 
 export interface AnalyticsOverviewDoc {
@@ -319,62 +320,62 @@ export function toCorrelationPairs(docData: QuestionCorrelationsDoc | null): Cor
   }));
 }
 
-export async function fetchAnalyticsOverview(): Promise<AnalyticsOverviewDoc | null> {
-  const snap = await getDoc(doc(db, 'analytics_serving', 'current', 'overview', 'current'));
+export async function fetchAnalyticsOverview(grade = 1): Promise<AnalyticsOverviewDoc | null> {
+  const snap = await getDoc(doc(db, 'analytics_serving', analyticsServingDocId(grade), 'overview', 'current'));
   return snap.exists() ? (snap.data() as AnalyticsOverviewDoc) : null;
 }
 
-export async function fetchAnalyticsOverviewBySubject(subject: string): Promise<AnalyticsOverviewDoc | null> {
-  const snap = await getDoc(doc(db, 'analytics_serving', 'current', 'overview_by_subject', toServingDocId(subject)));
+export async function fetchAnalyticsOverviewBySubject(subject: string, grade = 1): Promise<AnalyticsOverviewDoc | null> {
+  const snap = await getDoc(doc(db, 'analytics_serving', analyticsServingDocId(grade), 'overview_by_subject', toServingDocId(subject)));
   return snap.exists() ? (snap.data() as AnalyticsOverviewDoc) : null;
 }
 
-export async function fetchAnalyticsOverviewByCategory(category: string): Promise<AnalyticsOverviewDoc | null> {
-  const snap = await getDoc(doc(db, 'analytics_serving', 'current', 'overview_by_category', toServingDocId(category)));
+export async function fetchAnalyticsOverviewByCategory(category: string, grade = 1): Promise<AnalyticsOverviewDoc | null> {
+  const snap = await getDoc(doc(db, 'analytics_serving', analyticsServingDocId(grade), 'overview_by_category', toServingDocId(category)));
   return snap.exists() ? (snap.data() as AnalyticsOverviewDoc) : null;
 }
 
-export async function fetchUnitSummaries(): Promise<UnitSummaryDoc[]> {
-  const snap = await getDocs(collection(db, 'analytics_serving', 'current', 'unit_summaries'));
+export async function fetchUnitSummaries(grade = 1): Promise<UnitSummaryDoc[]> {
+  const snap = await getDocs(collection(db, 'analytics_serving', analyticsServingDocId(grade), 'unit_summaries'));
   return snap.docs.map((item) => item.data() as UnitSummaryDoc);
 }
 
-export async function fetchQuestionAnalysis(unitId: string): Promise<QuestionAnalysisDoc | null> {
-  const snap = await getDoc(doc(db, 'analytics_serving', 'current', 'question_analysis', unitId));
+export async function fetchQuestionAnalysis(unitId: string, grade = 1): Promise<QuestionAnalysisDoc | null> {
+  const snap = await getDoc(doc(db, 'analytics_serving', analyticsServingDocId(grade), 'question_analysis', unitId));
   return snap.exists() ? (snap.data() as QuestionAnalysisDoc) : null;
 }
 
-export async function fetchQuestionCorrelations(unitId: string): Promise<QuestionCorrelationsDoc | null> {
-  const snap = await getDoc(doc(db, 'analytics_serving', 'current', 'question_correlations', unitId));
+export async function fetchQuestionCorrelations(unitId: string, grade = 1): Promise<QuestionCorrelationsDoc | null> {
+  const snap = await getDoc(doc(db, 'analytics_serving', analyticsServingDocId(grade), 'question_correlations', unitId));
   return snap.exists() ? (snap.data() as QuestionCorrelationsDoc) : null;
 }
 
-export async function fetchUnitRankings(unitId: string): Promise<UnitRankingsDoc | null> {
-  const snap = await getDoc(doc(db, 'analytics_serving', 'current', 'unit_rankings', unitId));
+export async function fetchUnitRankings(unitId: string, grade = 1): Promise<UnitRankingsDoc | null> {
+  const snap = await getDoc(doc(db, 'analytics_serving', analyticsServingDocId(grade), 'unit_rankings', unitId));
   return snap.exists() ? (snap.data() as UnitRankingsDoc) : null;
 }
 
-export async function fetchPublicAnalyticsReportOverview(): Promise<PublicAnalyticsReportOverviewDoc | null> {
-  const snap = await getDoc(doc(db, 'public_analytics_serving', 'current', 'report_overview', 'current'));
+export async function fetchPublicAnalyticsReportOverview(grade = 1): Promise<PublicAnalyticsReportOverviewDoc | null> {
+  const snap = await getDoc(doc(db, 'public_analytics_serving', analyticsServingDocId(grade), 'report_overview', 'current'));
   return snap.exists() ? (snap.data() as PublicAnalyticsReportOverviewDoc) : null;
 }
 
-export async function fetchPublicAnalyticsReportTrends(): Promise<PublicAnalyticsReportTrendDoc | null> {
-  const snap = await getDoc(doc(db, 'public_analytics_serving', 'current', 'report_trends', 'current'));
+export async function fetchPublicAnalyticsReportTrends(grade = 1): Promise<PublicAnalyticsReportTrendDoc | null> {
+  const snap = await getDoc(doc(db, 'public_analytics_serving', analyticsServingDocId(grade), 'report_trends', 'current'));
   return snap.exists() ? (snap.data() as PublicAnalyticsReportTrendDoc) : null;
 }
 
-export async function fetchPublicAnalyticsReportCategories(): Promise<PublicAnalyticsReportCategoryDoc[]> {
-  const snap = await getDocs(collection(db, 'public_analytics_serving', 'current', 'report_categories'));
+export async function fetchPublicAnalyticsReportCategories(grade = 1): Promise<PublicAnalyticsReportCategoryDoc[]> {
+  const snap = await getDocs(collection(db, 'public_analytics_serving', analyticsServingDocId(grade), 'report_categories'));
   return snap.docs.map((item) => item.data() as PublicAnalyticsReportCategoryDoc);
 }
 
-export async function fetchPublicAnalyticsReportCategoryTrends(categoryKey: string): Promise<PublicAnalyticsReportTrendDoc | null> {
-  const snap = await getDoc(doc(db, 'public_analytics_serving', 'current', 'report_category_trends', categoryKey));
+export async function fetchPublicAnalyticsReportCategoryTrends(categoryKey: string, grade = 1): Promise<PublicAnalyticsReportTrendDoc | null> {
+  const snap = await getDoc(doc(db, 'public_analytics_serving', analyticsServingDocId(grade), 'report_category_trends', categoryKey));
   return snap.exists() ? (snap.data() as PublicAnalyticsReportTrendDoc) : null;
 }
 
-export async function fetchPublicAnalyticsReportUnits(): Promise<PublicAnalyticsReportUnitDoc[]> {
-  const snap = await getDocs(collection(db, 'public_analytics_serving', 'current', 'report_units'));
+export async function fetchPublicAnalyticsReportUnits(grade = 1): Promise<PublicAnalyticsReportUnitDoc[]> {
+  const snap = await getDocs(collection(db, 'public_analytics_serving', analyticsServingDocId(grade), 'report_units'));
   return snap.docs.map((item) => item.data() as PublicAnalyticsReportUnitDoc);
 }

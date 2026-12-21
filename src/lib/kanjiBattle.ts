@@ -68,6 +68,7 @@ export interface KanjiBattleRoom {
   hostUid: string;
   unitId: string;
   unitTitle: string;
+  grade?: number;
   status: 'waiting' | 'active' | 'completed' | 'cancelled';
   phase: 'waiting' | 'starting' | 'loading' | 'answering' | 'countdown' | 'completed';
   participants: Record<string, KanjiBattleParticipant>;
@@ -76,7 +77,7 @@ export interface KanjiBattleRoom {
   currentQuestionIndex: number;
 }
 export interface KanjiRoomListing {
-  roomId: string; hostName: string; unitTitle: string; participantCount: number; maxPlayers: number;
+  roomId: string; hostName: string; unitTitle: string; grade?: number; participantCount: number; maxPlayers: number;
   listedAt: number; expiresAt: number;
 }
 export async function kanjiBattleCall<T = { success: boolean }>(name: string, data: Record<string, unknown>): Promise<T> {

@@ -29,6 +29,16 @@ import {
 import { getEarnedWrittenIconReward } from "./iconRewards";
 import { resolveWrittenGradingConfig } from "./writtenGradingConfig";
 import { publicRankingName } from "./publicRankingName";
+import {
+  calculateStudentGrade,
+  globalStatsDocId,
+  kanjiBattleLeaderboardDocId,
+  needsAcademicProfileBackfill,
+  normalizeAcademicYear,
+  normalizeUnitGrade,
+  overallLeaderboardDocId,
+  resolveEffectiveAcademicProfile,
+} from "./academicGrade";
 import { completeActiveAnswers, filterActiveQuestionsServer } from "./questionAvailability";
 import {
   preserveTotalScoreForWrittenAttempt,
@@ -279,6 +289,9 @@ function buildAttemptSubmittedAnalyticsEvent(params: {
   mode: DrillMode;
   questionResults: AttemptSubmittedQuestionResult[];
   generation: number;
+  academicYear?: number;
+  grade?: number | null;
+  cohortYear?: number | null;
 }) {
   return {
     eventType: "ATTEMPT_SUBMITTED",
@@ -300,6 +313,9 @@ function buildAttemptSubmittedAnalyticsEvent(params: {
     source: "processDrillResult",
     questionResults: params.questionResults,
     generation: params.generation,
+    ...(params.academicYear !== undefined ? { academicYear: params.academicYear } : {}),
+    ...(params.grade !== undefined ? { grade: params.grade } : {}),
+    ...(params.cohortYear !== undefined ? { cohortYear: params.cohortYear } : {}),
   };
 }
 
@@ -1163,6 +1179,8 @@ export const finalizeKanjiBattleRoom = functions.region("us-central1").https.onC
     };
   });
 
+  const roomGrade = normalizeUnitGrade(room.grade, 1);
+
   const finalizeResult = await db.runTransaction(async (transaction) => {
     const markerRef = db.collection("kanji_battle_results").doc(roomId);
     const markerSnap = await transaction.get(markerRef);
@@ -1176,7 +1194,7 @@ export const finalizeKanjiBattleRoom = functions.region("us-central1").https.onC
     }
 
     const now = Timestamp.now();
-    const leaderboardRef = db.doc("leaderboards/kanjiBattle");
+    const leaderboardRef = db.doc(`leaderboards/${kanjiBattleLeaderboardDocId(roomGrade)}`);
     const leaderboardSnap = await transaction.get(leaderboardRef);
     let battleRankings: any[] = leaderboardSnap.exists ? (leaderboardSnap.data()?.rankings || []) : [];
     const userSnapshots = await Promise.all(
@@ -1214,20 +1232,21 @@ export const finalizeKanjiBattleRoom = functions.region("us-central1").https.onC
         },
       }, { merge: true });
 
-      const leaderboardEntry = {
-        uid: entry.uid,
-        name: publicRankingName(entry.name || userData.displayName),
-        xp: nextXp,
-        wins: nextWins,
-        totalBattles: nextTotalBattles,
-        icon: userData.icon || userData.kanjiIcon || "",
-        badges,
-        lastBattleAt: now.toDate().toISOString(),
-      };
-      battleRankings = [
-        ...battleRankings.filter((ranking: any) => ranking.uid !== entry.uid),
-        leaderboardEntry,
-      ];
+      const participantAcademic = resolveEffectiveAcademicProfile(userData);
+      battleRankings = battleRankings.filter((ranking: any) => ranking.uid !== entry.uid);
+      if (participantAcademic.roleCategory !== "teacher") {
+        const leaderboardEntry = {
+          uid: entry.uid,
+          name: publicRankingName(entry.name || userData.displayName),
+          xp: nextXp,
+          wins: nextWins,
+          totalBattles: nextTotalBattles,
+          icon: userData.icon || userData.kanjiIcon || "",
+          badges,
+          lastBattleAt: now.toDate().toISOString(),
+        };
+        battleRankings.push(leaderboardEntry);
+      }
     });
     battleRankings.sort((a: any, b: any) => {
       if (Number(b.xp || 0) !== Number(a.xp || 0)) return Number(b.xp || 0) - Number(a.xp || 0);
@@ -1242,6 +1261,7 @@ export const finalizeKanjiBattleRoom = functions.region("us-central1").https.onC
     transaction.set(markerRef, {
       roomId,
       unitId,
+      grade: roomGrade,
       hostUid: room.hostUid,
       playerCount: validParticipants.length,
       results,
@@ -1340,6 +1360,7 @@ export const processDrillResult = functions
   const unitTitle: string = unitData.title || unitId;
   const unitSubject: string = unitData.subject || "数学";
   const unitCategory: string = unitData.category || "その他";
+  const unitGrade: number = normalizeUnitGrade(unitData.grade, 1);
   const unitQuestions = await loadUnitQuestions(unitId, unitData, drillMode === "all");
   if (safeAnswers.length > unitQuestions.length) {
     throw new functions.https.HttpsError("invalid-argument", "回答数が問題数を超えています。");
@@ -1521,10 +1542,11 @@ export const processDrillResult = functions
     const attemptRef = db.collection(`users/${uid}/attempts`).doc(attemptDocId);
     const analyticsEventRef = db.collection("analytics_events").doc(`submit_${attemptDocId}`);
 
-    const [userSnap, attemptSnap, analyticsEventSnap] = await Promise.all([
+    const [userSnap, attemptSnap, analyticsEventSnap, academicConfigSnap] = await Promise.all([
       transaction.get(userRef),
       transaction.get(attemptRef),
       transaction.get(analyticsEventRef),
+      transaction.get(db.doc("config/academic")),
     ]);
 
     if (attemptSnap.exists) {
@@ -1545,6 +1567,21 @@ export const processDrillResult = functions
     }
 
     const userData = userSnap.data() || {};
+    const currentAcademicYear = normalizeAcademicYear(
+      academicConfigSnap.exists ? academicConfigSnap.data()?.currentAcademicYear : undefined,
+    );
+    const callerEmail = normalizeEmail(context.auth?.token?.email);
+    const effectiveAcademic = resolveEffectiveAcademicProfile(userData, callerEmail);
+    const isTeacherAccount = effectiveAcademic.roleCategory === "teacher";
+    const studentGrade = calculateStudentGrade(effectiveAcademic.cohortYear, currentAcademicYear);
+    if (!isTeacherAccount && studentGrade !== null && unitGrade > studentGrade) {
+      throw new functions.https.HttpsError(
+        "permission-denied",
+        "現在の学年より上の学年の単元は演習できません。",
+      );
+    }
+    const isReviewGrade = !isTeacherAccount && studentGrade !== null && unitGrade < studentGrade;
+    const effectiveLeaderboardGrade = normalizeUnitGrade(studentGrade ?? unitGrade, 1);
     const logicalDate = buildTokyoLogicalDate(now.toDate());
     const guard = normalizeDrillGuardState(
       userData.integrityGuardV1,
@@ -1619,6 +1656,59 @@ export const processDrillResult = functions
       correctCount: safeCorrectQuestions.length,
       rapidSubmissionSec: _rapidSubmissionSec,
     });
+
+    if (isReviewGrade) {
+      const expireAt = new Date(now.toDate().getTime() + 90 * 24 * 60 * 60 * 1000);
+      transaction.set(attemptRef, {
+        uid,
+        userName,
+        unitId,
+        unitTitle,
+        score: serverScore,
+        time,
+        date: dateStr,
+        mode: drillMode,
+        xpGain: 0,
+        answeredCount: totalAnswered,
+        generation: Math.max(1, Number(userData.learningGeneration) || 1),
+        roleCategory: effectiveAcademic.roleCategory,
+        cohortYear: effectiveAcademic.cohortYear,
+        academicYear: currentAcademicYear,
+        grade: studentGrade,
+        unitGrade,
+        isReviewGrade: true,
+        submittedAt: now,
+        expireAt: Timestamp.fromDate(expireAt),
+        details: [
+          ...safeCorrectQuestions.map((q: any) => ({ qId: q.id, isCorrect: true })),
+          ...safeWrongQuestions.map((q: any) => ({ qId: q.id, isCorrect: false })),
+        ],
+      });
+      const currentXpReview = Number(userData.xp) || 0;
+      const currentLevelReview = calculateLevelAndProgressServer(currentXpReview).level;
+      return {
+        success: true,
+        isHighScore: false,
+        isLevelUp: false,
+        oldLevel: currentLevelReview,
+        newLevel: currentLevelReview,
+        xpGain: 0,
+        newTotalXp: currentXpReview,
+        isReviewGrade: true,
+        xpDetails: {
+          base: 0,
+          combo: 0,
+          multiplier: 1,
+          multiplierBonus: 0,
+          finalXp: 0,
+          xpCapped: false,
+          xpEarningLocked: false,
+          isReviewGrade: true,
+        },
+        ...questionResults,
+        _rapidSubmission: _rapidSubmissionSec,
+      };
+    }
 
     const currentXp = Number(userData.xp) || 0;
     const currentIcon = userData.icon || "📐";
@@ -1714,7 +1804,14 @@ export const processDrillResult = functions
       nextLevelXp: newLevelData.nextLevelXp,
       updatedAt: dateStr,
       learningGeneration: Math.max(1, Number(userData.learningGeneration) || 1),
-      hasParticipated: true,
+      hasParticipated: isTeacherAccount ? Boolean(userData.hasParticipated) : true,
+      ...(needsAcademicProfileBackfill(userData, callerEmail)
+        ? {
+            roleCategory: effectiveAcademic.roleCategory,
+            entryYearCode: effectiveAcademic.entryYearCode,
+            cohortYear: effectiveAcademic.cohortYear,
+          }
+        : {}),
       ...(userSnap.exists && currentIcon !== "📐" ? {} : { icon: "📐" })
     };
     
@@ -1744,23 +1841,29 @@ export const processDrillResult = functions
       totalCorrect: (existingUnitData.totalCorrect || 0) + safeCorrectQuestions.length,
       drillCount: drillCount + 1,
       reviewV1: learningReviewUpdate.reviewV1,
+      grade: unitGrade,
       updatedAt: dateStr
     };
 
-    // 2-4. totalScore の再計算 (自己修復ロジック)
-    // increment を使わず、全ての単元の maxScore を合計することで不整合を防ぐ
+    // 2-4. totalScore の再計算 (自己修復ロジック：現学年の単元のみ合算)
+    // increment を使わず、該当学年の maxScore を合計することで不整合を防ぐ
     const updatedStatsForTotal = { ...existingUnitStats, [unitId]: statsPathValue };
     const recalculatedTotalScore = Object.values(updatedStatsForTotal).reduce((acc: number, stat: any) => {
-      return acc + (stat.maxScore || 0);
+      const statGrade = stat?.grade === undefined ? 1 : normalizeUnitGrade(stat.grade, 1);
+      if (studentGrade !== null && statGrade !== effectiveLeaderboardGrade) {
+        return acc;
+      }
+      return acc + (stat?.maxScore || 0);
     }, 0);
     const totalAttemptsAtLastFlag = Object.values(updatedStatsForTotal).reduce((acc: number, stat: any) => {
       return acc + Number(stat.drillCount || 0);
     }, 0);
     userUpdate.totalScore = recalculatedTotalScore;
-    if (isHighScore || isLevelUp || Math.floor(currentXp / 100) < Math.floor(newTotalXp / 100)) {
+    if (!isTeacherAccount && (isHighScore || isLevelUp || Math.floor(currentXp / 100) < Math.floor(newTotalXp / 100))) {
       await updateLeaderboard(transaction, {
         uid, userName, icon: currentIcon, level: newLevel, xp: newTotalXp,
         totalScore: recalculatedTotalScore, incrementParticipantCount: isFirstParticipation,
+        grade: effectiveLeaderboardGrade,
       });
     }
 
@@ -1809,6 +1912,12 @@ export const processDrillResult = functions
       xpGain: finalXpGain,
       answeredCount: totalAnswered,
       generation: Math.max(1, Number(userData.learningGeneration) || 1),
+      roleCategory: effectiveAcademic.roleCategory,
+      cohortYear: effectiveAcademic.cohortYear,
+      academicYear: currentAcademicYear,
+      grade: studentGrade,
+      unitGrade,
+      isReviewGrade: false,
       submittedAt: now,
       expireAt: Timestamp.fromDate(expireAt),
       details: [
@@ -1819,29 +1928,34 @@ export const processDrillResult = functions
 
     // Keep only the lightweight participant counter here. Drill/correct totals
     // are derived from analytics_events by the BigQuery aggregation pipeline.
-    if (isFirstParticipation) {
-      transaction.set(db.doc("stats/global"), {
+    if (!isTeacherAccount && isFirstParticipation) {
+      transaction.set(db.doc(`stats/${globalStatsDocId(effectiveLeaderboardGrade)}`), {
         totalParticipants: FieldValue.increment(1),
         updatedAt: dateStr,
       }, { merge: true });
     }
-    transaction.set(analyticsEventRef, buildAttemptSubmittedAnalyticsEvent({
-      now,
-      attemptId: attemptDocId,
-      uid,
-      unitId,
-      unitTitle,
-      subject: unitSubject,
-      category: unitCategory,
-      score: serverScore,
-      timeSec: time,
-      xpGain: finalXpGain,
-      correctCount: safeCorrectQuestions.length,
-      answeredCount: safeCorrectQuestions.length + safeWrongQuestions.length,
-      mode: drillMode,
-      questionResults: questionResultsForAnalytics,
-      generation: Math.max(1, Number(userData.learningGeneration) || 1),
-    }));
+    if (!isTeacherAccount) {
+      transaction.set(analyticsEventRef, buildAttemptSubmittedAnalyticsEvent({
+        now,
+        attemptId: attemptDocId,
+        uid,
+        unitId,
+        unitTitle,
+        subject: unitSubject,
+        category: unitCategory,
+        score: serverScore,
+        timeSec: time,
+        xpGain: finalXpGain,
+        correctCount: safeCorrectQuestions.length,
+        answeredCount: safeCorrectQuestions.length + safeWrongQuestions.length,
+        mode: drillMode,
+        questionResults: questionResultsForAnalytics,
+        generation: Math.max(1, Number(userData.learningGeneration) || 1),
+        academicYear: currentAcademicYear,
+        grade: studentGrade,
+        cohortYear: effectiveAcademic.cohortYear,
+      }));
+    }
 
     if (shouldSampleIntegrity) {
       queueIntegritySample(transaction, {
@@ -2159,6 +2273,7 @@ export const submitWrittenDrillResult = functions
       throw new functions.https.HttpsError("invalid-argument", "不正な問題IDが含まれています。");
     }
 
+    const unitGrade = normalizeUnitGrade(unitData.grade, 1);
     const gradingConfigSnap = await db.doc(`units/${unitId}/grading_configs/${questionId}`).get();
     const resolvedConfig = resolveWrittenGradingConfig(
       question as Record<string, unknown>,
@@ -2175,11 +2290,25 @@ export const submitWrittenDrillResult = functions
     const gradingClaimId = randomUUID();
     const reservation = await db.runTransaction(async (transaction) => {
       const userRef = db.doc(`users/${uid}`);
-      const [userSnap, attemptTxnSnap, limitTxnSnap] = await Promise.all([
+      const [userSnap, attemptTxnSnap, limitTxnSnap, academicSnap] = await Promise.all([
         transaction.get(userRef),
         transaction.get(attemptRef),
         transaction.get(limitRef),
+        transaction.get(db.doc("config/academic")),
       ]);
+      const reserveUserData = userSnap.exists ? userSnap.data() || {} : {};
+      const reserveAcademicYear = normalizeAcademicYear(
+        academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+      );
+      const reserveCallerEmail = normalizeEmail(context.auth?.token?.email);
+      const reserveAcademic = resolveEffectiveAcademicProfile(reserveUserData, reserveCallerEmail);
+      const reserveStudentGrade = calculateStudentGrade(reserveAcademic.cohortYear, reserveAcademicYear);
+      if (reserveAcademic.roleCategory !== "teacher" && reserveStudentGrade !== null && unitGrade > reserveStudentGrade) {
+        throw new functions.https.HttpsError(
+          "permission-denied",
+          "現在の学年より上の学年の記述式イベントは提出できません。",
+        );
+      }
       const limitData = limitTxnSnap.data() || {};
       const lastAttemptId = clampString(limitData.lastAttemptId, 120) || null;
       const lastAttemptRef =
@@ -2261,6 +2390,7 @@ export const submitWrittenDrillResult = functions
             totalXpEarned: Number(existingWrittenStats.totalXpEarned) || 0,
             remainingAttempts,
             limit,
+            grade: unitGrade,
             updatedAt: dateStr,
           },
         },
@@ -2396,10 +2526,11 @@ export const submitWrittenDrillResult = functions
     const result = await db.runTransaction(async (transaction) => {
       const userRef = db.doc(`users/${uid}`);
       const analyticsEventRef = db.collection("analytics_events").doc(`written_${attemptDocId}`);
-      const [userSnap, attemptTxnSnap, analyticsEventSnap] = await Promise.all([
+      const [userSnap, attemptTxnSnap, analyticsEventSnap, academicConfigSnap] = await Promise.all([
         transaction.get(userRef),
         transaction.get(attemptRef),
         transaction.get(analyticsEventRef),
+        transaction.get(db.doc("config/academic")),
       ]);
 
       if (!attemptTxnSnap.exists) {
@@ -2454,12 +2585,23 @@ export const submitWrittenDrillResult = functions
       } = finalization.metadata;
 
       const userData = userSnap.exists ? userSnap.data() || {} : {};
+      const currentAcademicYear = normalizeAcademicYear(
+        academicConfigSnap.exists ? academicConfigSnap.data()?.currentAcademicYear : undefined,
+      );
+      const callerEmail = normalizeEmail(context.auth?.token?.email);
+      const effectiveAcademic = resolveEffectiveAcademicProfile(userData, callerEmail);
+      const isTeacherAccount = effectiveAcademic.roleCategory === "teacher";
+      const studentGrade = calculateStudentGrade(effectiveAcademic.cohortYear, currentAcademicYear);
+      const isReviewGrade = !isTeacherAccount && studentGrade !== null && unitGrade < studentGrade;
+      const effectiveLeaderboardGrade = normalizeUnitGrade(studentGrade ?? unitGrade, 1);
+      const appliedWrittenXpGain = isReviewGrade ? 0 : finalXpGain;
+      const appliedIconReward = isReviewGrade ? null : earnedIconReward;
       const currentXp = Number(userData.xp) || 0;
       const currentIcon = userData.icon || "📐";
       const existingWrittenStats = userData.writtenStats?.[unitId] || {};
       const previousMaxScore = Number(existingWrittenStats.maxScore) || 0;
-      const isHighScore = grading.score > previousMaxScore;
-      const newTotalXp = currentXp + finalXpGain;
+      const isHighScore = !isReviewGrade && grading.score > previousMaxScore;
+      const newTotalXp = currentXp + appliedWrittenXpGain;
       const oldLevelData = calculateLevelAndProgressServer(currentXp);
       const newLevelData = calculateLevelAndProgressServer(newTotalXp);
       const isLevelUp = newLevelData.level > oldLevelData.level;
@@ -2467,14 +2609,14 @@ export const submitWrittenDrillResult = functions
         ? userData.unlockedIcons
         : {};
       const isNewIconReward = Boolean(
-        earnedIconReward
-        && !Object.prototype.hasOwnProperty.call(existingUnlockedIcons, earnedIconReward.id)
+        appliedIconReward
+        && !Object.prototype.hasOwnProperty.call(existingUnlockedIcons, appliedIconReward.id)
       );
-      const iconRewardRecord = earnedIconReward
+      const iconRewardRecord = appliedIconReward
         ? {
-            id: earnedIconReward.id,
-            name: earnedIconReward.name,
-            imageUrl: earnedIconReward.imageUrl,
+            id: appliedIconReward.id,
+            name: appliedIconReward.name,
+            imageUrl: appliedIconReward.imageUrl,
             sourceUnitId: unitId,
             sourceQuestionId: questionId,
             sourceAttemptId: attemptDocId,
@@ -2482,36 +2624,70 @@ export const submitWrittenDrillResult = functions
           }
         : null;
 
-      if (isLevelUp || Math.floor(currentXp / 100) < Math.floor(newTotalXp / 100)) {
+      if (!isTeacherAccount && !isReviewGrade && (isLevelUp || Math.floor(currentXp / 100) < Math.floor(newTotalXp / 100))) {
         await updateLeaderboard(transaction, {
           uid, userName, icon: currentIcon, level: newLevelData.level, xp: newTotalXp,
           totalScore: preserveTotalScoreForWrittenAttempt(userData.totalScore), incrementParticipantCount: false,
+          grade: effectiveLeaderboardGrade,
         });
       }
 
-      transaction.set(userRef, {
-        xp: newTotalXp,
-        level: newLevelData.level,
-        title: getTitleForLevelServer(newLevelData.level),
-        progressPercent: newLevelData.progressPercent,
-        currentLevelXp: newLevelData.currentLevelXp,
-        nextLevelXp: newLevelData.nextLevelXp,
-        updatedAt: dateStr,
-        ...(currentIcon !== "📐" ? {} : { icon: "📐" }),
-        ...(isNewIconReward && iconRewardRecord
-          ? { unlockedIcons: { [iconRewardRecord.id]: iconRewardRecord } }
-          : {}),
-        writtenStats: {
-          [unitId]: {
-            maxScore: isHighScore ? grading.score : previousMaxScore,
-            bestAttemptId: isHighScore ? attemptDocId : (existingWrittenStats.bestAttemptId || null),
-            totalXpEarned: (existingWrittenStats.totalXpEarned || 0) + finalXpGain,
-            remainingAttempts,
-            limit,
-            updatedAt: dateStr,
+      if (!isReviewGrade) {
+        transaction.set(userRef, {
+          xp: newTotalXp,
+          level: newLevelData.level,
+          title: getTitleForLevelServer(newLevelData.level),
+          progressPercent: newLevelData.progressPercent,
+          currentLevelXp: newLevelData.currentLevelXp,
+          nextLevelXp: newLevelData.nextLevelXp,
+          updatedAt: dateStr,
+          ...(needsAcademicProfileBackfill(userData, callerEmail)
+            ? {
+                roleCategory: effectiveAcademic.roleCategory,
+                entryYearCode: effectiveAcademic.entryYearCode,
+                cohortYear: effectiveAcademic.cohortYear,
+              }
+            : {}),
+          ...(currentIcon !== "📐" ? {} : { icon: "📐" }),
+          ...(isNewIconReward && iconRewardRecord
+            ? { unlockedIcons: { [iconRewardRecord.id]: iconRewardRecord } }
+            : {}),
+          writtenStats: {
+            [unitId]: {
+              maxScore: isHighScore ? grading.score : previousMaxScore,
+              bestAttemptId: isHighScore ? attemptDocId : (existingWrittenStats.bestAttemptId || null),
+              totalXpEarned: (existingWrittenStats.totalXpEarned || 0) + appliedWrittenXpGain,
+              remainingAttempts,
+              limit,
+              grade: unitGrade,
+              updatedAt: dateStr,
+            },
           },
-        },
-      }, { merge: true });
+        }, { merge: true });
+      } else {
+        const isReviewHigher = grading.score > previousMaxScore;
+        transaction.set(userRef, {
+          updatedAt: dateStr,
+          ...(needsAcademicProfileBackfill(userData, callerEmail)
+            ? {
+                roleCategory: effectiveAcademic.roleCategory,
+                entryYearCode: effectiveAcademic.entryYearCode,
+                cohortYear: effectiveAcademic.cohortYear,
+              }
+            : {}),
+          writtenStats: {
+            [unitId]: {
+              maxScore: isReviewHigher ? grading.score : previousMaxScore,
+              bestAttemptId: isReviewHigher ? attemptDocId : (existingWrittenStats.bestAttemptId || null),
+              totalXpEarned: Number(existingWrittenStats.totalXpEarned) || 0,
+              remainingAttempts,
+              limit,
+              grade: unitGrade,
+              updatedAt: dateStr,
+            },
+          },
+        }, { merge: true });
+      }
       transaction.set(limitRef, {
         unitId,
         usedAttempts: attemptOrdinal,
@@ -2532,7 +2708,7 @@ export const submitWrittenDrillResult = functions
         score: grading.score,
         time,
         date: dateStr,
-        xpGain: finalXpGain,
+        xpGain: appliedWrittenXpGain,
         includeInTotalScore: WRITTEN_INCLUDE_IN_TOTAL_SCORE,
         attemptOrdinal,
         attemptLimit: limit,
@@ -2540,13 +2716,19 @@ export const submitWrittenDrillResult = functions
         previousAttemptId,
         isFinalAllowedAttempt,
         remainingAttempts,
+        roleCategory: effectiveAcademic.roleCategory,
+        cohortYear: effectiveAcademic.cohortYear,
+        academicYear: currentAcademicYear,
+        grade: studentGrade,
+        unitGrade,
+        isReviewGrade,
         grading,
         archive,
-        ...(earnedIconReward ? {
+        ...(appliedIconReward ? {
           iconReward: {
-            id: earnedIconReward.id,
-            name: earnedIconReward.name,
-            imageUrl: earnedIconReward.imageUrl,
+            id: appliedIconReward.id,
+            name: appliedIconReward.name,
+            imageUrl: appliedIconReward.imageUrl,
           },
         } : {}),
         gradedAt: now,
@@ -2558,39 +2740,46 @@ export const submitWrittenDrillResult = functions
         sha256: archive.sha256,
         createdAt: now,
       });
-      transaction.set(analyticsEventRef, {
-        eventType: "WRITTEN_ATTEMPT_SUBMITTED",
-        eventVersion: 2,
-        occurredAt: now,
-        logicalDate: buildLogicalDate(now.toDate()),
-        attemptId: attemptDocId,
-        uid,
-        unitId,
-        unitTitle: String(unitData.title || unitId),
-        subject: unitData.subject || "math",
-        category: unitData.category || "written",
-        score: grading.score,
-        timeSec: time,
-        xpGain: finalXpGain,
-        attemptOrdinal,
-        attemptLimit: limit,
-        attemptGroupId,
-        previousAttemptId,
-        isFinalAllowedAttempt,
-        remainingAttempts,
-        source: "submitWrittenDrillResult",
-        includeInTotalScore: WRITTEN_INCLUDE_IN_TOTAL_SCORE,
-        questionResults: [{
-          questionId,
-          questionOrder: Number(question.order || 1),
+      if (!isTeacherAccount && !isReviewGrade) {
+        transaction.set(analyticsEventRef, {
+          eventType: "WRITTEN_ATTEMPT_SUBMITTED",
+          eventVersion: 2,
+          occurredAt: now,
+          logicalDate: buildLogicalDate(now.toDate()),
+          attemptId: attemptDocId,
+          uid,
+          unitId,
+          unitTitle: String(unitData.title || unitId),
+          subject: unitData.subject || "math",
+          category: unitData.category || "written",
           score: grading.score,
+          timeSec: time,
+          xpGain: appliedWrittenXpGain,
           attemptOrdinal,
           attemptLimit: limit,
           attemptGroupId,
           previousAttemptId,
           isFinalAllowedAttempt,
-        }],
-      });
+          remainingAttempts,
+          academicYear: currentAcademicYear,
+          grade: studentGrade,
+          unitGrade,
+          isReviewGrade: false,
+          cohortYear: effectiveAcademic.cohortYear,
+          source: "submitWrittenDrillResult",
+          includeInTotalScore: WRITTEN_INCLUDE_IN_TOTAL_SCORE,
+          questionResults: [{
+            questionId,
+            questionOrder: Number(question.order || 1),
+            score: grading.score,
+            attemptOrdinal,
+            attemptLimit: limit,
+            attemptGroupId,
+            previousAttemptId,
+            isFinalAllowedAttempt,
+          }],
+        });
+      }
 
       return {
         success: true,
@@ -2599,7 +2788,8 @@ export const submitWrittenDrillResult = functions
         oldLevel: oldLevelData.level,
         newLevel: newLevelData.level,
         score: grading.score,
-        xpGain: finalXpGain,
+        xpGain: appliedWrittenXpGain,
+        isReviewGrade,
         newTotalXp,
         remainingAttempts,
         attemptOrdinal,
@@ -2609,11 +2799,11 @@ export const submitWrittenDrillResult = functions
         isFinalAllowedAttempt,
         grading,
         modelAnswer: modelAnswerText,
-        iconReward: earnedIconReward
+        iconReward: appliedIconReward
           ? {
-              id: earnedIconReward.id,
-              name: earnedIconReward.name,
-              imageUrl: earnedIconReward.imageUrl,
+              id: appliedIconReward.id,
+              name: appliedIconReward.name,
+              imageUrl: appliedIconReward.imageUrl,
               newlyUnlocked: isNewIconReward,
             }
           : null,
@@ -2728,17 +2918,26 @@ export const resetUserLearningData = functions
 
     const now = Timestamp.now();
     const userRef = db.doc(`users/${uid}`);
-    const leaderboardRef = db.doc("leaderboards/overall");
     const resetResult = await db.runTransaction(async (transaction) => {
-      const [userSnap, leaderboardSnap] = await Promise.all([
+      const [userSnap, academicSnap] = await Promise.all([
         transaction.get(userRef),
-        transaction.get(leaderboardRef),
+        transaction.get(db.doc("config/academic")),
       ]);
       if (!userSnap.exists) {
         throw new functions.https.HttpsError("not-found", "ユーザーが見つかりません。");
       }
 
       const userData = userSnap.data() || {};
+      const currentAcademicYear = normalizeAcademicYear(
+        academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+      );
+      const effectiveAcademic = resolveEffectiveAcademicProfile(userData);
+      const targetGrade = normalizeUnitGrade(
+        calculateStudentGrade(effectiveAcademic.cohortYear, currentAcademicYear),
+        1,
+      );
+      const leaderboardRef = db.doc(`leaderboards/${overallLeaderboardDocId(targetGrade)}`);
+      const leaderboardSnap = await transaction.get(leaderboardRef);
       const previousGeneration = Math.max(1, Number(userData.learningGeneration) || 1);
       const learningGeneration = previousGeneration + 1;
       const hadParticipation = userData.hasParticipated === true
@@ -2833,17 +3032,27 @@ export const setUserIcon = functions
     }
 
     const userRef = db.doc(`users/${uid}`);
-    const leaderboardRef = db.doc("leaderboards/overall");
     await db.runTransaction(async (transaction) => {
-      const [userSnap, leaderboardSnap] = await Promise.all([
+      const [userSnap, academicSnap] = await Promise.all([
         transaction.get(userRef),
-        transaction.get(leaderboardRef),
+        transaction.get(db.doc("config/academic")),
       ]);
       if (!userSnap.exists) {
         throw new functions.https.HttpsError("not-found", "ユーザープロフィールが見つかりません。");
       }
 
       const userData = userSnap.data() || {};
+      const currentAcademicYear = normalizeAcademicYear(
+        academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+      );
+      const effectiveAcademic = resolveEffectiveAcademicProfile(userData, context.auth?.token?.email);
+      const targetGrade = normalizeUnitGrade(
+        calculateStudentGrade(effectiveAcademic.cohortYear, currentAcademicYear),
+        1,
+      );
+      const leaderboardRef = db.doc(`leaderboards/${overallLeaderboardDocId(targetGrade)}`);
+      const leaderboardSnap =
+        effectiveAcademic.roleCategory !== "teacher" ? await transaction.get(leaderboardRef) : null;
       const level = calculateLevelAndProgressServer(Number(userData.xp) || 0).level;
       const isLevelIcon = MATH_LEVEL_ICONS.slice(0, level).includes(requestedIcon as typeof MATH_LEVEL_ICONS[number]);
       const unlockedIcons = userData.unlockedIcons && typeof userData.unlockedIcons === "object"
@@ -2863,7 +3072,7 @@ export const setUserIcon = functions
         updatedAt: new Date().toISOString(),
       });
 
-      if (leaderboardSnap.exists) {
+      if (leaderboardSnap && leaderboardSnap.exists) {
         const leaderboardData = leaderboardSnap.data() || {};
         const rankings = Array.isArray(leaderboardData.rankings)
           ? leaderboardData.rankings.map((entry: any) => (
@@ -2989,7 +3198,8 @@ export const resetWrittenEventData = functions.region("us-central1").https.onCal
   }
 
   if (restoreXp && touchedUidList.length > 0) {
-    const leaderboardRef = db.doc("leaderboards/overall");
+    const unitGrade = normalizeUnitGrade(unitSnap.data()?.grade, 1);
+    const leaderboardRef = db.doc(`leaderboards/${overallLeaderboardDocId(unitGrade)}`);
     await db.runTransaction(async (transaction) => {
       const leaderboardSnap = await transaction.get(leaderboardRef);
       if (!leaderboardSnap.exists) return;
@@ -3077,8 +3287,9 @@ async function updateLeaderboard(transaction: FirebaseFirestore.Transaction, inf
   xp: number;
   totalScore: number;
   incrementParticipantCount: boolean;
+  grade: number;
 }) {
-  const leaderboardRef = db.doc("leaderboards/overall");
+  const leaderboardRef = db.doc(`leaderboards/${overallLeaderboardDocId(info.grade)}`);
   const leaderboardSnap = await transaction.get(leaderboardRef);
   const leaderboardData = leaderboardSnap.exists ? leaderboardSnap.data() || {} : {};
   let rankings: any[] = Array.isArray(leaderboardData.rankings)

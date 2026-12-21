@@ -99,7 +99,7 @@ test('all-unit pool pins ten unique copies across replacement, retries, particip
   for (let i = 0; i < 25; i++) batch.set(db.doc(`kanji_battle_pools/${version}/questions/${i}`), {
     question_text: `問題${i}`, answer: '山', sourceUnitId: 'original', sourceQuestionId: String(i),
   });
-  batch.set(db.doc('kanji_battle_pools/active'), { version, count: 25 });
+  batch.set(db.doc('kanji_battle_pools/active_g1'), { version, count: 25 });
   await batch.commit();
   const requestId = randomUUID();
   const id = (await run('createKanjiBattleRoom', { unitId: 'kanji-all-random', requestId }, uids[0])).roomId;
@@ -109,7 +109,7 @@ test('all-unit pool pins ten unique copies across replacement, retries, particip
   expect(new Set(first.questions.map((q: any) => q.id)).size).toBe(10);
   expect(first.questions.every((q: any) => q.answer === undefined && q.sourceUnitId === undefined)).toBe(true);
   await expect(run('getKanjiBattleQuestions', { roomId: id }, uids[1])).rejects.toThrow();
-  await db.doc('kanji_battle_pools/active').set({ version: randomUUID(), count: 30 });
+  await db.doc('kanji_battle_pools/active_g1').set({ version: randomUUID(), count: 30 });
   expect((await run('createKanjiBattleRoom', { unitId: 'kanji-all-random', requestId }, uids[0])).roomId).toBe(id);
   await run('joinKanjiBattleRoom', { roomId: id }, uids[1]);
   expect(await run('getKanjiBattleQuestions', { roomId: id }, uids[1])).toEqual(first);
@@ -129,11 +129,11 @@ test('all-unit pool pins ten unique copies across replacement, retries, particip
   await run('submitKanjiBattleOcr', payload, uids[0]);
   expect((await rr.child(`playerScores/${uids[0]}`).get()).exists()).toBe(true);
   expect((await db.doc('units/ocr-battle-test').get()).data()).toEqual(sourceBefore);
-  await db.doc('kanji_battle_pools/active').set({ version, count: 9 });
+  await db.doc('kanji_battle_pools/active_g1').set({ version, count: 9 });
   await expect(run('createKanjiBattleRoom', { unitId: 'kanji-all-random', requestId: randomUUID() }, uids[0])).rejects.toThrow();
 
   // An old immutable pool must not enable new rooms after the live questions are removed.
-  await db.doc('kanji_battle_pools/active').set({ version, count: 25 });
+  await db.doc('kanji_battle_pools/active_g1').set({ version, count: 25 });
   const liveUnits = (await db.collection('units').get()).docs.filter(unit =>
     [unit.data().subject, unit.data().baseSubject].some(value => value === 'kanji' || value === '漢字'));
   try {
@@ -153,7 +153,7 @@ test('pool publisher verifies all copies and leaves source units unchanged', asy
   const { readSource } = require('../scripts/build-kanji-battle-pool');
   const before = await readSource(admin.firestore());
   execFileSync(process.execPath, ['scripts/build-kanji-battle-pool.js', '--apply'], { env: process.env });
-  const active = (await admin.firestore().doc('kanji_battle_pools/active').get()).data()!;
+  const active = (await admin.firestore().doc('kanji_battle_pools/active_g1').get()).data()!;
   expect(active.count).toBe(before.questions.length);
   expect(active.sourceFingerprint).toBe(before.hash);
   expect((await readSource(admin.firestore())).hash).toBe(before.hash);

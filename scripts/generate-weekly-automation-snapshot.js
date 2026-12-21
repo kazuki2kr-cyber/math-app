@@ -24,6 +24,7 @@ function parseArgs(argv) {
     asOfDate: toDateKeyInTokyo(),
     output: DEFAULT_OUTPUT,
     projectId: process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || DEFAULT_PROJECT_ID,
+    grade: 1,
     strict: false,
     checkAuth: false,
   };
@@ -33,13 +34,20 @@ function parseArgs(argv) {
       options.strict = true;
     } else if (argument === '--check-auth') {
       options.checkAuth = true;
-    } else if (argument === '--as-of' || argument === '--output' || argument === '--project-id') {
+    } else if (argument === '--as-of' || argument === '--output' || argument === '--project-id' || argument === '--grade') {
       const value = argv[index + 1];
       if (!value || value.startsWith('--')) throw new Error(`${argument} の値が必要です。`);
       index += 1;
       if (argument === '--as-of') options.asOfDate = value;
       if (argument === '--output') options.output = value;
       if (argument === '--project-id') options.projectId = value;
+      if (argument === '--grade') {
+        const parsedGrade = Number(value);
+        if (!Number.isInteger(parsedGrade) || parsedGrade < 1 || parsedGrade > 6) {
+          throw new Error(`--grade は 1〜6 の整数を指定してください: ${value}`);
+        }
+        options.grade = parsedGrade;
+      }
     } else if (argument === '--help') {
       options.help = true;
     } else {
@@ -56,6 +64,7 @@ Options:
   --as-of YYYY-MM-DD   集計基準日（日本時間、既定: 今日）
   --output PATH        JSON出力先（既定: ${DEFAULT_OUTPUT}）
   --project-id ID      Firebase project ID（既定: ${DEFAULT_PROJECT_ID}）
+  --grade N            対象学年 1〜6（既定: 1）
   --check-auth         データを保存せず認証・読み取り権限だけを確認
   --strict             一部の取得失敗でも終了コードを1にする
   --help               このヘルプを表示`);
@@ -244,11 +253,12 @@ async function readRestFeedback(projectId, idToken, collectionName, startDate, e
   return result.filter((row) => row.document).map((row) => parseRestDocument(row.document));
 }
 
-async function createDataSource(projectId) {
+async function createDataSource(projectId, grade = 1) {
+  const servingDocId = `current_g${grade}`;
   let restError = null;
   try {
     const idToken = await signInForRest();
-    await readRestDoc(projectId, idToken, 'public_analytics_serving/current/manifest/current');
+    await readRestDoc(projectId, idToken, `public_analytics_serving/${servingDocId}/manifest/current`);
     return {
       authentication: 'firebase-auth-admin-rules',
       readDoc: (documentPath) => readRestDoc(projectId, idToken, documentPath),
@@ -269,7 +279,7 @@ async function createDataSource(projectId) {
     }
     if (!admin.apps.length) admin.initializeApp({ projectId });
     const db = admin.firestore();
-    await db.doc('public_analytics_serving/current/manifest/current').get();
+    await db.doc(`public_analytics_serving/${servingDocId}/manifest/current`).get();
     return {
       authentication: 'application-default-credentials',
       readDoc: (documentPath) => readDoc(db, documentPath),
@@ -337,7 +347,7 @@ async function main() {
   const windows = buildWeeklyWindows(options.asOfDate);
   if (options.checkAuth) {
     try {
-      const checkedSource = await createDataSource(options.projectId);
+      const checkedSource = await createDataSource(options.projectId, options.grade);
       console.log(`authentication=${checkedSource.authentication}, status=ready`);
     } catch (error) {
       const safe = safeError('authentication', error);
@@ -349,7 +359,7 @@ async function main() {
   const errors = [];
   let dataSource;
   try {
-    dataSource = await createDataSource(options.projectId);
+    dataSource = await createDataSource(options.projectId, options.grade);
   } catch (error) {
     errors.push(safeError('authentication', error));
     dataSource = {
@@ -359,13 +369,14 @@ async function main() {
       readFeedback: async () => [],
     };
   }
+  const servingDocId = `current_g${options.grade}`;
   const [overview, trends, categories, generalFeedback, writtenFeedback] = await Promise.all([
     settle('public_analytics_serving/report_overview', () => dataSource.readDoc(
-      'public_analytics_serving/current/report_overview/current'), errors, {}),
+      `public_analytics_serving/${servingDocId}/report_overview/current`), errors, {}),
     settle('public_analytics_serving/report_trends', () => dataSource.readDoc(
-      'public_analytics_serving/current/report_trends/current'), errors, { days: [] }),
+      `public_analytics_serving/${servingDocId}/report_trends/current`), errors, { days: [] }),
     settle('public_analytics_serving/report_categories', () => dataSource.readCollection(
-      'public_analytics_serving/current/report_categories'), errors, []),
+      `public_analytics_serving/${servingDocId}/report_categories`), errors, []),
     settle('user_feedback', () => dataSource.readFeedback('user_feedback',
       windows.current.startDate, windows.current.endExclusive), errors, []),
     settle('written_grading_feedback', () => dataSource.readFeedback('written_grading_feedback',

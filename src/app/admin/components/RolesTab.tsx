@@ -29,6 +29,8 @@ interface RolesTabProps {
   appAccessInvites: Array<{ email: string; createdAt: string; createdByEmail: string }>;
   appAccessListLoading: boolean;
   onFetchAppAccessList: () => void;
+  academicYear?: number;
+  onRolloverAcademicYear?: (targetAcademicYear: number, confirmPhrase: string) => Promise<void>;
   onSetMessage: (v: string) => void;
 }
 
@@ -42,10 +44,31 @@ export default function RolesTab({
   onFetchAdminList,
   appAccessEmail, setAppAccessEmail,
   appAccessAccounts, appAccessInvites, appAccessListLoading, onFetchAppAccessList,
+  academicYear = 2026,
+  onRolloverAcademicYear,
   onSetMessage,
 }: RolesTabProps) {
   const [localRoleLoading, setLocalRoleLoading] = React.useState(false);
   const [localAccessLoading, setLocalAccessLoading] = React.useState(false);
+  const [rolloverConfirmPhrase, setRolloverConfirmPhrase] = React.useState('');
+  const [rolloverLoading, setRolloverLoading] = React.useState(false);
+  const nextAcademicYear = academicYear + 1;
+  const expectedRolloverPhrase = `ROLLOVER-${nextAcademicYear}`;
+
+  const handleRolloverSubmit = async () => {
+    if (!onRolloverAcademicYear || rolloverLoading) return;
+    if (rolloverConfirmPhrase.trim() !== expectedRolloverPhrase) return;
+    if (!window.confirm(`【最終確認】\n現在年度を ${academicYear}年度 → ${nextAcademicYear}年度 に切り替えます。\n\n・現在のランキングはアーカイブ保存されます\n・全ユーザーのXP、レベル、スコア、履歴、限定アイコン、漢字シーズンバッジがすべてリセットされます\n・g26は自動で中2、g27は中1として扱われます\n\n本当に実行しますか？`)) {
+      return;
+    }
+    setRolloverLoading(true);
+    try {
+      await onRolloverAcademicYear(nextAcademicYear, rolloverConfirmPhrase.trim());
+      setRolloverConfirmPhrase('');
+    } finally {
+      setRolloverLoading(false);
+    }
+  };
 
   const handleRoleAction = async (isAdmin: boolean) => {
     if (!roleEmail || localRoleLoading) return;
@@ -314,6 +337,52 @@ export default function RolesTab({
           </div>
         </CardContent>
       </Card>
+
+      {/* 年度管理・新年度更新（全データリセット） */}
+      {onRolloverAcademicYear && (
+        <Card className="border-t-4 border-t-red-500 shadow-sm">
+          <CardHeader className="bg-red-50/60 border-b">
+            <CardTitle className="text-lg text-red-800 flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5" /> 年度管理・新年度更新（全データリセット）
+            </CardTitle>
+            <CardDescription className="text-red-900/80">
+              現在の設定年度: <strong>{academicYear}年度</strong> → 次の年度: <strong>{nextAcademicYear}年度</strong>
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="p-6 space-y-4">
+            <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-900 space-y-1.5">
+              <p className="font-bold">実行すると、以下の処理が一括で行われます（取り消し不可）:</p>
+              <ul className="list-disc list-inside space-y-1 text-xs">
+                <li>{academicYear}年度の各学年ランキング（数学・漢字通常・漢字対戦）をアーカイブ保存</li>
+                <li>全ユーザーの数学・漢字XP、レベル、スコア、演習履歴を削除</li>
+                <li>限定アバターアイコン（unlockedIcons）および漢字シーズン認証バッジ（kanjiSeasonBadges）をすべて削除</li>
+                <li>現在年度を {nextAcademicYear}年度 に更新（例: g26 → 中2、g27 → 中1 へ自動切替）</li>
+              </ul>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
+              <div className="flex-1 space-y-1.5">
+                <label className="text-xs font-bold text-gray-700">
+                  確認のため <code className="bg-gray-100 px-1.5 py-0.5 rounded font-mono text-red-700">{expectedRolloverPhrase}</code> と入力してください
+                </label>
+                <Input
+                  value={rolloverConfirmPhrase}
+                  onChange={(e) => setRolloverConfirmPhrase(e.target.value)}
+                  placeholder={expectedRolloverPhrase}
+                  className="font-mono"
+                />
+              </div>
+              <Button
+                variant="destructive"
+                onClick={handleRolloverSubmit}
+                disabled={rolloverLoading || rolloverConfirmPhrase.trim() !== expectedRolloverPhrase}
+                className="font-bold"
+              >
+                {rolloverLoading ? '年度更新を実行中...' : `${nextAcademicYear}年度へ更新（全リセット）`}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

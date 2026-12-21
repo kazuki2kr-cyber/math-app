@@ -834,4 +834,331 @@ describe('Firestore Security Rules', () => {
       setDoc(adminConfigRef, { modelAnswer: 'updated', gradingRubric: [] }, { merge: true })
     ).resolves.toBeUndefined();
   });
+
+  // ─────────────────────────────────────────────────────
+  // config/academic & users 学年・教員自動分類ルール
+  // ─────────────────────────────────────────────────────
+
+  const buildBaseSelfCreateUserPayload = (uid: string, email: string) => ({
+    uid,
+    email,
+    displayName: 'Test User',
+    lastLoginAt: '2026-04-01T00:00:00.000Z',
+    createdAt: '2026-04-01T00:00:00.000Z',
+    xp: 0,
+    icon: '📐',
+    hasAgreedToTerms: false,
+    termsVersion: null,
+    privacyPolicyVersion: null,
+    legalAgreedAt: null,
+    isAdmin: false,
+  });
+
+  test('config/academic はアプリ利用権限のある認証ユーザーのみ読み取れ、管理者のみ書き込める', async () => {
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), 'config', 'academic'), {
+        currentAcademicYear: 2026,
+      });
+    });
+
+    const anonCtx = testEnv.unauthenticatedContext();
+    const unauthorizedExternalCtx = testEnv.authenticatedContext('ext-denied', {
+      email: 'stranger@example.com',
+    });
+    const studentCtx = testEnv.authenticatedContext('stu-26', {
+      email: 'g260001@shibaurafzk.com',
+    });
+    const teacherCtx = testEnv.authenticatedContext('tea-1', {
+      email: 'teacher@shibaurafzk.com',
+    });
+    const invitedCtx = testEnv.authenticatedContext('ext-allowed', {
+      email: 'bob@example.com',
+      appAccess: true,
+    });
+    const adminCtx = testEnv.authenticatedContext(adminId, { admin: true });
+
+    await expect(getDoc(doc(anonCtx.firestore(), 'config', 'academic'))).rejects.toThrow();
+    await expect(
+      getDoc(doc(unauthorizedExternalCtx.firestore(), 'config', 'academic'))
+    ).rejects.toThrow();
+
+    for (const ctx of [studentCtx, teacherCtx, invitedCtx, adminCtx]) {
+      const ref = doc(ctx.firestore(), 'config', 'academic');
+      const snap = await getDoc(ref);
+      expect(snap.data()?.currentAcademicYear).toBe(2026);
+    }
+
+    for (const ctx of [anonCtx, unauthorizedExternalCtx, studentCtx, teacherCtx, invitedCtx]) {
+      await expect(
+        setDoc(doc(ctx.firestore(), 'config', 'academic'), { currentAcademicYear: 2027 })
+      ).rejects.toThrow();
+    }
+
+    await expect(
+      setDoc(doc(adminCtx.firestore(), 'config', 'academic'), { currentAcademicYear: 2027 })
+    ).resolves.toBeUndefined();
+  });
+
+  test('生徒メール (g26 / 大文字 G27 / 先頭ゼロ g09) はメール一致の生徒属性のみで自己作成でき、偽装・部分指定・上書きフラグは拒否される', async () => {
+    const validCases = [
+      { uid: 'stu-g26', email: 'g260123@shibaurafzk.com', entryYearCode: 26, cohortYear: 2026 },
+      { uid: 'stu-G27', email: 'G270456@shibaurafzk.com', entryYearCode: 27, cohortYear: 2027 },
+      { uid: 'stu-g09', email: 'g090007@shibaurafzk.com', entryYearCode: 9, cohortYear: 2009 },
+    ];
+
+    for (const c of validCases) {
+      const ctx = testEnv.authenticatedContext(c.uid, { email: c.email });
+      const ref = doc(ctx.firestore(), 'users', c.uid);
+      await expect(
+        setDoc(ref, {
+          ...buildBaseSelfCreateUserPayload(c.uid, c.email),
+          roleCategory: 'student',
+          entryYearCode: c.entryYearCode,
+          cohortYear: c.cohortYear,
+        })
+      ).resolves.toBeUndefined();
+    }
+
+    // 年度偽装 (g26 が 25 期や不整合 cohortYear を申告)
+    const forgeYearCtx = testEnv.authenticatedContext('forge-year', {
+      email: 'g260999@shibaurafzk.com',
+    });
+    const forgeYearRef = doc(forgeYearCtx.firestore(), 'users', 'forge-year');
+    await expect(
+      setDoc(forgeYearRef, {
+        ...buildBaseSelfCreateUserPayload('forge-year', 'g260999@shibaurafzk.com'),
+        roleCategory: 'student',
+        entryYearCode: 25,
+        cohortYear: 2025,
+      })
+    ).rejects.toThrow();
+    await expect(
+      setDoc(forgeYearRef, {
+        ...buildBaseSelfCreateUserPayload('forge-year', 'g260999@shibaurafzk.com'),
+        roleCategory: 'student',
+        entryYearCode: 26,
+        cohortYear: 2025,
+      })
+    ).rejects.toThrow();
+
+    // 教員ロール偽装 (ドキュメント内 email を偽装してもトークン基準で拒否)
+    await expect(
+      setDoc(forgeYearRef, {
+        ...buildBaseSelfCreateUserPayload('forge-year', 'teacher@shibaurafzk.com'),
+        roleCategory: 'teacher',
+        entryYearCode: null,
+        cohortYear: null,
+      })
+    ).rejects.toThrow();
+
+    // 部分指定 (1個または2個のみ) は拒否
+    await expect(
+      setDoc(forgeYearRef, {
+        ...buildBaseSelfCreateUserPayload('forge-year', 'g260999@shibaurafzk.com'),
+        roleCategory: 'student',
+      })
+    ).rejects.toThrow();
+    await expect(
+      setDoc(forgeYearRef, {
+        ...buildBaseSelfCreateUserPayload('forge-year', 'g260999@shibaurafzk.com'),
+        roleCategory: 'student',
+        entryYearCode: 26,
+      })
+    ).rejects.toThrow();
+
+    // roleCategoryOverridden の自己申告は値に関わらず拒否
+    for (const overriddenValue of [true, false]) {
+      await expect(
+        setDoc(forgeYearRef, {
+          ...buildBaseSelfCreateUserPayload('forge-year', 'g260999@shibaurafzk.com'),
+          roleCategory: 'student',
+          entryYearCode: 26,
+          cohortYear: 2026,
+          roleCategoryOverridden: overriddenValue,
+        })
+      ).rejects.toThrow();
+    }
+  });
+
+  test('非 gYY 学校メールおよび appAccess 外部メールは教員属性のみで自己作成でき、生徒偽装は拒否される', async () => {
+    const teacherAccounts = [
+      { uid: 'school-teacher', token: { email: 'teacher@shibaurafzk.com' } },
+      { uid: 'external-invited', token: { email: 'bob@example.com', appAccess: true } },
+      { uid: 'external-g26-like', token: { email: 'g26external@example.com', appAccess: true } },
+    ];
+
+    for (const account of teacherAccounts) {
+      const ctx = testEnv.authenticatedContext(account.uid, account.token);
+      const ref = doc(ctx.firestore(), 'users', account.uid);
+
+      // 生徒偽装は拒否
+      await expect(
+        setDoc(ref, {
+          ...buildBaseSelfCreateUserPayload(account.uid, account.token.email),
+          roleCategory: 'student',
+          entryYearCode: 26,
+          cohortYear: 2026,
+        })
+      ).rejects.toThrow();
+
+      // 非 null 年度の混入は拒否
+      await expect(
+        setDoc(ref, {
+          ...buildBaseSelfCreateUserPayload(account.uid, account.token.email),
+          roleCategory: 'teacher',
+          entryYearCode: 26,
+          cohortYear: null,
+        })
+      ).rejects.toThrow();
+
+      // 正規の教員属性で成功
+      await expect(
+        setDoc(ref, {
+          ...buildBaseSelfCreateUserPayload(account.uid, account.token.email),
+          roleCategory: 'teacher',
+          entryYearCode: null,
+          cohortYear: null,
+        })
+      ).resolves.toBeUndefined();
+    }
+  });
+
+  test('旧形式での自己作成互換・初回1回限りの自己バックフィル・再変更禁止・管理者上書き保護が機能する', async () => {
+    const legacyStudentId = 'legacy-g26';
+    const legacyStudentEmail = 'g261111@shibaurafzk.com';
+    const studentCtx = testEnv.authenticatedContext(legacyStudentId, {
+      email: legacyStudentEmail,
+    });
+    const studentRef = doc(studentCtx.firestore(), 'users', legacyStudentId);
+
+    // 1. 学年属性3フィールドなしの旧形式自己作成は引き続き成功
+    await expect(
+      setDoc(studentRef, buildBaseSelfCreateUserPayload(legacyStudentId, legacyStudentEmail))
+    ).resolves.toBeUndefined();
+
+    // 2. 不正値や部分フィールドでの自己バックフィルは拒否
+    await expect(
+      updateDoc(studentRef, {
+        roleCategory: 'teacher',
+        entryYearCode: null,
+        cohortYear: null,
+      })
+    ).rejects.toThrow();
+    await expect(
+      updateDoc(studentRef, {
+        roleCategory: 'student',
+        entryYearCode: 26,
+      })
+    ).rejects.toThrow();
+
+    // 3. 初回1回の正規自己バックフィル（lastLoginAt 同時更新を含む）は成功
+    await expect(
+      setDoc(
+        studentRef,
+        {
+          lastLoginAt: '2026-04-02T00:00:00.000Z',
+          roleCategory: 'student',
+          entryYearCode: 26,
+          cohortYear: 2026,
+        },
+        { merge: true }
+      )
+    ).resolves.toBeUndefined();
+
+    // 4. バックフィル完了後は roleCategory / entryYearCode / cohortYear / roleCategoryOverridden を変更不可
+    await expect(
+      updateDoc(studentRef, {
+        roleCategory: 'teacher',
+        entryYearCode: null,
+        cohortYear: null,
+      })
+    ).rejects.toThrow();
+    await expect(
+      updateDoc(studentRef, {
+        entryYearCode: 25,
+        cohortYear: 2025,
+      })
+    ).rejects.toThrow();
+    await expect(
+      updateDoc(studentRef, {
+        roleCategoryOverridden: true,
+      })
+    ).rejects.toThrow();
+
+    // 通常の lastLoginAt / 利用規約同意更新は引き続き可能
+    await expect(
+      updateDoc(studentRef, {
+        lastLoginAt: '2026-04-03T00:00:00.000Z',
+        hasAgreedToTerms: true,
+      })
+    ).resolves.toBeUndefined();
+
+    // 教員アカウントでも旧形式自己作成 → 初回1回の自己バックフィルが成功し、以後の変更は拒否される
+    const legacyTeacherId = 'legacy-teacher';
+    const legacyTeacherEmail = 'teacher2@shibaurafzk.com';
+    const teacherCtx = testEnv.authenticatedContext(legacyTeacherId, {
+      email: legacyTeacherEmail,
+    });
+    const teacherRef = doc(teacherCtx.firestore(), 'users', legacyTeacherId);
+    await expect(
+      setDoc(teacherRef, buildBaseSelfCreateUserPayload(legacyTeacherId, legacyTeacherEmail))
+    ).resolves.toBeUndefined();
+    await expect(
+      setDoc(
+        teacherRef,
+        {
+          lastLoginAt: '2026-04-02T00:00:00.000Z',
+          roleCategory: 'teacher',
+          entryYearCode: null,
+          cohortYear: null,
+        },
+        { merge: true }
+      )
+    ).resolves.toBeUndefined();
+    await expect(
+      updateDoc(teacherRef, {
+        roleCategory: 'student',
+        entryYearCode: 26,
+        cohortYear: 2026,
+      })
+    ).rejects.toThrow();
+
+    // 5. 管理者が roleCategoryOverridden: true を設定している場合、roleCategory 未設定でも初回バックフィル不可
+    const overriddenId = 'overridden-g26';
+    const overriddenEmail = 'g262222@shibaurafzk.com';
+    await testEnv.withSecurityRulesDisabled(async (context) => {
+      await setDoc(doc(context.firestore(), 'users', overriddenId), {
+        ...buildBaseSelfCreateUserPayload(overriddenId, overriddenEmail),
+        roleCategoryOverridden: true,
+      });
+    });
+
+    const overriddenCtx = testEnv.authenticatedContext(overriddenId, {
+      email: overriddenEmail,
+    });
+    const overriddenRef = doc(overriddenCtx.firestore(), 'users', overriddenId);
+    await expect(
+      setDoc(
+        overriddenRef,
+        {
+          lastLoginAt: '2026-04-02T00:00:00.000Z',
+          roleCategory: 'student',
+          entryYearCode: 26,
+          cohortYear: 2026,
+        },
+        { merge: true }
+      )
+    ).rejects.toThrow();
+
+    // 管理者は roleCategory / entryYearCode / cohortYear / roleCategoryOverridden を自由に更新可能
+    const adminCtx = testEnv.authenticatedContext(adminId, { admin: true });
+    await expect(
+      updateDoc(doc(adminCtx.firestore(), 'users', overriddenId), {
+        roleCategory: 'teacher',
+        entryYearCode: null,
+        cohortYear: null,
+        roleCategoryOverridden: true,
+      })
+    ).resolves.toBeUndefined();
+  });
 });

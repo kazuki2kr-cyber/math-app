@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { collection, collectionGroup, getDocs, query, where } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import {
@@ -16,6 +16,7 @@ import { BarChart3, RefreshCw, RotateCcw, Sigma, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { db, functions } from '@/lib/firebase';
 import { MathDisplay } from '@/components/MathDisplay';
+import { formatGradeLabel, normalizeUnitGrade } from '@/lib/academicGrade';
 
 type WrittenAttempt = {
   id: string;
@@ -280,7 +281,7 @@ function isMathWrittenUnit(unit: any): boolean {
   return subjectText.includes('math') || subjectText.includes('数学');
 }
 
-export default function WrittenAnalyticsTab() {
+export default function WrittenAnalyticsTab({ selectedGrade = 'all' }: { selectedGrade?: number | 'all' }) {
   const [writtenUnits, setWrittenUnits] = useState<any[]>([]);
   const [selectedUnitId, setSelectedUnitId] = useState('');
   const [selectedQuestion, setSelectedQuestion] = useState<any | null>(null);
@@ -292,7 +293,24 @@ export default function WrittenAnalyticsTab() {
   const [showIndividualResponses, setShowIndividualResponses] = useState(false);
   const [message, setMessage] = useState('');
 
-  const selectedUnit = writtenUnits.find((unit) => unit.id === selectedUnitId) || null;
+  const filteredWrittenUnits = useMemo(
+    () =>
+      selectedGrade === 'all'
+        ? writtenUnits
+        : writtenUnits.filter((unit) => normalizeUnitGrade(unit.grade, 1) === selectedGrade),
+    [selectedGrade, writtenUnits]
+  );
+
+  useEffect(() => {
+    if (selectedUnitId && !filteredWrittenUnits.some((unit) => unit.id === selectedUnitId)) {
+      setSelectedUnitId('');
+      setAttempts([]);
+      setSelectedQuestion(null);
+      setShowIndividualResponses(false);
+    }
+  }, [filteredWrittenUnits, selectedUnitId]);
+
+  const selectedUnit = filteredWrittenUnits.find((unit) => unit.id === selectedUnitId) || null;
   const overallSummary = useMemo(() => buildOverallSummary(attempts), [attempts]);
   const rubricSummary = useMemo(() => buildRubricSummary(attempts), [attempts]);
   const rubricImprovementSummary = useMemo(() => buildRubricImprovementSummary(attempts), [attempts]);
@@ -429,15 +447,18 @@ export default function WrittenAnalyticsTab() {
           className="w-full rounded-md border bg-white px-3 py-2 text-sm focus:border-primary focus:ring-2 focus:ring-primary/20 md:max-w-xl"
         >
           <option value="">-- 選択してください --</option>
-          {writtenUnits.map((unit) => (
+          {filteredWrittenUnits.map((unit) => (
             <option key={unit.id} value={unit.id}>
+              {selectedGrade === 'all' ? `[${formatGradeLabel(normalizeUnitGrade(unit.grade, 1))}] ` : ''}
               {unit.title || unit.id}
             </option>
           ))}
         </select>
-        {writtenUnits.length === 0 && (
+        {filteredWrittenUnits.length === 0 && (
           <p className="mt-3 text-xs text-amber-700">
-            まだ記述式イベント一覧を読み込んでいません。必要なときだけ「イベント一覧を読み込む」を押してください。
+            {writtenUnits.length === 0
+              ? 'まだ記述式イベント一覧を読み込んでいません。必要なときだけ「イベント一覧を読み込む」を押してください。'
+              : '選択中の学年に該当する記述式イベントはありません。'}
           </p>
         )}
         {selectedQuestion?.question_text && (

@@ -6,7 +6,7 @@ async function grantKanjiAccess(request: APIRequestContext) {
     'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-key',
     {
       data: {
-        email: 'test@shibaurafzk.com',
+        email: 'g26test@shibaurafzk.com',
         password: 'emulator-test-password',
         returnSecureToken: true,
       },

@@ -4,14 +4,17 @@ import React from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { formatGradeLabel, JUNIOR_HIGH_GRADES } from '@/lib/academicGrade';
 
 interface KanjiImportTabProps {
   loading: boolean;
+  importGrade: number;
+  setImportGrade: (v: number) => void;
   onFileUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onDownloadTemplate: () => void;
 }
 
-export default function KanjiImportTab({ loading, onFileUpload, onDownloadTemplate }: KanjiImportTabProps) {
+export default function KanjiImportTab({ loading, importGrade, setImportGrade, onFileUpload, onDownloadTemplate }: KanjiImportTabProps) {
   return (
     <Card className="border-t-4 border-t-orange-500 shadow-sm mt-4 font-serif">
       <CardHeader>
@@ -21,6 +24,21 @@ export default function KanjiImportTab({ loading, onFileUpload, onDownloadTempla
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-orange-200 bg-orange-50/70 p-4">
+          <label className="text-sm font-bold text-orange-950">対象学年:</label>
+          <select
+            value={importGrade}
+            onChange={(e) => setImportGrade(Number(e.target.value))}
+            className="text-sm border border-orange-200 rounded-md px-3 py-1.5 bg-white font-bold text-orange-950"
+          >
+            {JUNIOR_HIGH_GRADES.map((g) => (
+              <option key={g} value={g}>{formatGradeLabel(g)}</option>
+            ))}
+          </select>
+          <span className="text-xs text-orange-900/70">
+            ※中2以降は単元IDに自動で <code>g2__</code> 等が付き、他学年と衝突しません。
+          </span>
+        </div>
         <div className="flex flex-col sm:flex-row gap-4">
           <Input
             type="file"

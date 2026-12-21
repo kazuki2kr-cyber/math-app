@@ -10,7 +10,7 @@ const database = getDatabase(app);
 const users: string[] = [];
 test.beforeAll(async () => {
   if (!process.env.FIREBASE_DATABASE_EMULATOR_HOST) throw new Error('Database emulator required');
-  for (const email of ['admin@shibaurafzk.com', 'test@shibaurafzk.com']) {
+  for (const email of ['admin@shibaurafzk.com', 'g26test@shibaurafzk.com']) {
     const auth = getAuth(app);
     const user = await auth.getUserByEmail(email).catch(() => auth.createUser({ email, password: 'emulator-test-password' }));
     users.push(user.uid);

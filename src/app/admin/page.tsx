@@ -8,12 +8,18 @@ import { getFunctions, httpsCallable } from 'firebase/functions';
 import { FileText, Database, UserCheck, Shield, Zap, BarChart, Users, MessageSquare, Bell } from 'lucide-react';
 import { parseOptions } from '@/lib/utils';
 import { getImportSubjectMetadata, getImportedUnitId } from '@/lib/mathSubjects';
+import {
+  formatGradeLabel,
+  globalStatsDocId,
+  JUNIOR_HIGH_GRADES,
+  normalizeUnitGrade,
+} from '@/lib/academicGrade';
 import AnalyticsTab from './components/AnalyticsTab';
 import ImportTab from './components/ImportTab';
 import UnitsTab from './components/UnitsTab';
 import type { WrittenLessonMetadata } from './components/WrittenLessonMetadataEditor';
 import ScoresTab from './components/ScoresTab';
-import XpTab from './components/XpTab';
+import XpTab, { type AcademicOverrideMode } from './components/XpTab';
 import SuspiciousTab from './components/SuspiciousTab';
 import RolesTab from './components/RolesTab';
 import FeedbackTab from './components/FeedbackTab';
@@ -43,7 +49,7 @@ function getAttemptUid(attempt: any): string | null {
 }
 
 export default function AdminPage() {
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, academicYear } = useAuth();
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
   
@@ -70,6 +76,8 @@ export default function AdminPage() {
   const [analyticsAutoLoad, setAnalyticsAutoLoad] = useState(false);
 
   const [importSubject, setImportSubject] = useState<string>('math');
+  const [importGrade, setImportGrade] = useState<number>(1);
+  const [adminSelectedGrade, setAdminSelectedGrade] = useState<number | 'all'>(1);
   const [unitFilterSubject, setUnitFilterSubject] = useState<string>('all');
   const [unitFilterCategory, setUnitFilterCategory] = useState<string>('all');
   const [updatingQuestionKeys, setUpdatingQuestionKeys] = useState<Set<string>>(new Set());
@@ -245,9 +253,10 @@ export default function AdminPage() {
       const snap = await getDocs(collection(db, 'units'));
       const unitsArray = snap.docs.map(d => d.data());
       
-      // stats/global を取得（総プレイ回数など）
+      // stats/global_g{grade} を取得（総プレイ回数など）
       try {
-        const globalStatsDoc = await getDoc(doc(db, 'stats', 'global'));
+        const statsTargetGrade = adminSelectedGrade === 'all' ? 1 : adminSelectedGrade;
+        const globalStatsDoc = await getDoc(doc(db, 'stats', globalStatsDocId(statsTargetGrade)));
         if (globalStatsDoc.exists()) {
           setGlobalStats(globalStatsDoc.data());
         }
@@ -760,6 +769,48 @@ export default function AdminPage() {
     }
   };
 
+  const handleSetAcademicProfile = async (
+    uid: string,
+    displayName: string,
+    mode: AcademicOverrideMode,
+    entryYearCode?: number,
+  ) => {
+    setLoading(true);
+    setMessage('ユーザー区分を更新中...');
+    try {
+      const fn = httpsCallable<
+        { uid: string; mode: AcademicOverrideMode; entryYearCode?: number },
+        {
+          success: boolean;
+          roleCategory: 'student' | 'teacher';
+          entryYearCode: number | null;
+          cohortYear: number | null;
+          roleCategoryOverridden: boolean;
+        }
+      >(getFunctions(undefined, 'us-central1'), 'adminSetUserAcademicProfile');
+      const response = await fn({ uid, mode, entryYearCode });
+      setUsers((current) =>
+        current.map((candidate) =>
+          candidate.docId === uid
+            ? {
+                ...candidate,
+                roleCategory: response.data.roleCategory,
+                entryYearCode: response.data.entryYearCode,
+                cohortYear: response.data.cohortYear,
+                roleCategoryOverridden: response.data.roleCategoryOverridden,
+              }
+            : candidate,
+        ),
+      );
+      setMessage(`✅ ${displayName} さんの区分を更新しました。`);
+    } catch (error: any) {
+      console.error(error);
+      setMessage(`❌ 区分更新に失敗しました: ${error.message || error}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleToggleSelectScore = (docId: string) => {
     const newSet = new Set(selectedScoreIds);
     if (newSet.has(docId)) {
@@ -770,12 +821,29 @@ export default function AdminPage() {
     setSelectedScoreIds(newSet);
   };
 
-  const handleSelectAllScores = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.checked) {
-      setSelectedScoreIds(new Set(scores.map(s => s.docId)));
-    } else {
-      setSelectedScoreIds(new Set());
-    }
+  useEffect(() => {
+    setSelectedScoreIds(new Set());
+    if (!isAdmin) return;
+    const statsTargetGrade = adminSelectedGrade === 'all' ? 1 : adminSelectedGrade;
+    void getDoc(doc(db, 'stats', globalStatsDocId(statsTargetGrade)))
+      .then((snap) => {
+        setGlobalStats(snap.exists() ? snap.data() : { totalParticipants: 0 });
+      })
+      .catch(() => {
+        console.warn('stats/global の取得に失敗しました');
+      });
+  }, [adminSelectedGrade, isAdmin]);
+
+  const handleSelectAllScores = (checked: boolean, visibleDocIds: string[]) => {
+    setSelectedScoreIds((prev) => {
+      const next = new Set(prev);
+      if (checked) {
+        visibleDocIds.forEach((docId) => next.add(docId));
+      } else {
+        visibleDocIds.forEach((docId) => next.delete(docId));
+      }
+      return next;
+    });
   };
 
   const handleBatchDeleteScores = async () => {
@@ -847,6 +915,35 @@ export default function AdminPage() {
     setLoading(false);
   };
 
+  const handleRolloverAcademicYear = async (targetAcademicYear: number, confirmPhrase: string) => {
+    setLoading(true);
+    setMessage('年度更新（アーカイブ保存・全データリセット）を実行中...');
+    try {
+      const fn = httpsCallable<
+        { targetAcademicYear: number; confirmPhrase: string },
+        {
+          success: boolean;
+          previousAcademicYear: number;
+          currentAcademicYear: number;
+          resetUserCount: number;
+          archivedLeaderboardCount: number;
+        }
+      >(getFunctions(undefined, 'us-central1'), 'adminRolloverAcademicYear');
+      const res = await fn({ targetAcademicYear, confirmPhrase });
+      setScores([]);
+      setUsers([]);
+      setGlobalStats({ totalParticipants: 0 });
+      setMessage(
+        `✅ 年度更新が完了しました（${res.data.previousAcademicYear}年度 → ${res.data.currentAcademicYear}年度 / 初期化 ${res.data.resetUserCount}名 / アーカイブ ${res.data.archivedLeaderboardCount}件）。画面を再読み込みしてください。`,
+      );
+    } catch (error: any) {
+      console.error(error);
+      setMessage(`エラー: 年度更新に失敗しました: ${error.message || error}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -869,6 +966,7 @@ export default function AdminPage() {
             const {
               unit_id,
               subject: csvSubject,
+              grade: csvGrade,
               question_text,
               options,
               answer_index,
@@ -895,7 +993,10 @@ export default function AdminPage() {
             if (csvSubject && csvSubject !== subjectMetadata.subject) {
               throw new Error(`${unit_id}: CSVの教科「${csvSubject}」と選択中の教科「${subjectMetadata.subject}」が一致しません。`);
             }
-            const unitDocId = getImportedUnitId(subjectMetadata.subject, unit_id);
+            if (csvGrade !== undefined && String(csvGrade).trim() !== '' && normalizeUnitGrade(csvGrade, -1) !== importGrade) {
+              throw new Error(`${unit_id}: CSVの学年「${csvGrade}」と選択中の学年「${formatGradeLabel(importGrade)}」が一致しません。`);
+            }
+            const unitDocId = getImportedUnitId(subjectMetadata.subject, unit_id, importGrade);
             const rowDrillType = question_type === 'written' ? 'written' : 'multiple_choice';
             const writtenAttemptLimit = Math.max(2, parseInt(written_attempt_limit, 10) || 2);
 
@@ -906,6 +1007,7 @@ export default function AdminPage() {
                   title: `単元 ${unit_id}`,
                   subject: subjectMetadata.subject,
                   baseSubject: subjectMetadata.baseSubject,
+                  grade: importGrade,
                   mode: subjectMetadata.mode,
                   drillType: rowDrillType,
                   eventStatus: rowDrillType === 'written' ? (event_status || 'active') : null,
@@ -1080,9 +1182,41 @@ export default function AdminPage() {
 
   return (
     <div className="p-4 md:p-6 max-w-5xl mx-auto space-y-6">
-      <div className="flex items-center space-x-3 mb-6">
-        <Database className="w-8 h-8 text-primary" />
-        <h2 className="text-2xl font-bold text-gray-800">管理者ダッシュボード</h2>
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+        <div className="flex items-center space-x-3">
+          <Database className="w-8 h-8 text-primary" />
+          <h2 className="text-2xl font-bold text-gray-800">管理者ダッシュボード</h2>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-gray-50 px-3 py-2">
+          <span className="text-xs font-bold text-gray-600">
+            {academicYear}年度 ／ 対象学年:
+          </span>
+          {JUNIOR_HIGH_GRADES.map((g) => (
+            <button
+              key={g}
+              type="button"
+              onClick={() => setAdminSelectedGrade(g)}
+              className={`rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
+                adminSelectedGrade === g
+                  ? 'bg-primary text-primary-foreground'
+                  : 'bg-white border text-gray-700 hover:bg-gray-100'
+              }`}
+            >
+              {formatGradeLabel(g)}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setAdminSelectedGrade('all')}
+            className={`rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
+              adminSelectedGrade === 'all'
+                ? 'bg-primary text-primary-foreground'
+                : 'bg-white border text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            全学年・教員
+          </button>
+        </div>
       </div>
 
       <div className="flex space-x-2 overflow-x-auto border-b">
@@ -1177,6 +1311,8 @@ export default function AdminPage() {
           loading={loading}
           importSubject={importSubject}
           setImportSubject={setImportSubject}
+          importGrade={importGrade}
+          setImportGrade={setImportGrade}
           onFileUpload={handleFileUpload}
           onDownloadTemplate={handleDownloadTemplate}
         />
@@ -1187,6 +1323,7 @@ export default function AdminPage() {
         <UnitsTab
           units={units}
           loading={loading}
+          selectedGrade={adminSelectedGrade}
           unitFilterSubject={unitFilterSubject}
           setUnitFilterSubject={setUnitFilterSubject}
           unitFilterCategory={unitFilterCategory}
@@ -1207,6 +1344,7 @@ export default function AdminPage() {
         <ScoresTab
           scores={scores}
           loading={loading}
+          selectedGrade={adminSelectedGrade}
           displayScoresCount={displayScoresCount}
           setDisplayScoresCount={setDisplayScoresCount}
           selectedScoreIds={selectedScoreIds}
@@ -1229,7 +1367,10 @@ export default function AdminPage() {
           setEditingXp={setEditingXp}
           onUpdateXp={handleUpdateXp}
           onResetUserData={handleResetUserData}
+          academicYear={academicYear}
+          selectedGradeFilter={adminSelectedGrade}
           onToggleXpEarningLock={handleToggleXpEarningLock}
+          onSetAcademicProfile={handleSetAcademicProfile}
           onRefresh={fetchUsers}
         />
       )}
@@ -1255,6 +1396,7 @@ export default function AdminPage() {
           units={units}
           scores={scores}
           globalStats={globalStats}
+          selectedGrade={adminSelectedGrade === 'all' ? 1 : adminSelectedGrade}
           selectedUnitForStats={selectedUnitForStats}
           setSelectedUnitForStats={setSelectedUnitForStats}
           onResetAllData={handleResetAllData}
@@ -1267,7 +1409,7 @@ export default function AdminPage() {
       )}
 
       {activeTab === 'writtenAnalytics' && (
-        <WrittenAnalyticsTab />
+        <WrittenAnalyticsTab selectedGrade={adminSelectedGrade} />
       )}
 
       {activeTab === 'feedback' && (
@@ -1314,6 +1456,8 @@ export default function AdminPage() {
           appAccessInvites={appAccessInvites}
           appAccessListLoading={appAccessListLoading}
           onFetchAppAccessList={fetchAppAccessList}
+          academicYear={academicYear}
+          onRolloverAcademicYear={handleRolloverAcademicYear}
           onSetMessage={setMessage}
         />
       )}

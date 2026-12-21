@@ -1,3 +1,5 @@
+import { kanjiSeasonArchiveDocId } from './academicGrade';
+
 export interface KanjiSeasonBadge {
   seasonId: string;
   seasonNumber: number;
@@ -124,6 +126,13 @@ export function getClosingSeasonBadgeFields(user: { kanjiLevel?: number; level?:
   };
 
   return { [`kanjiSeasonBadges.${CLOSING_KANJI_SEASON.id}`]: badge };
+}
+
+export function getKanjiSeasonArchiveDocId(
+  season: { archiveDocumentId: string },
+  grade = 1,
+): string {
+  return kanjiSeasonArchiveDocId(season.archiveDocumentId, grade);
 }
 
 export function getKanjiSeasonBadges(data: any): KanjiSeasonBadge[] {

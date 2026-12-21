@@ -6,11 +6,18 @@ import {
   signInWithPopup,
   signOut as firebaseSignOut,
   onAuthStateChanged,
-  User as FirebaseUser,
 } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { auth, db } from '@/lib/firebase';
+import {
+  AcademicRoleCategory,
+  calculateStudentGrade,
+  classifyAccountByEmail,
+  DEFAULT_ACADEMIC_YEAR,
+  normalizeAcademicYear,
+  resolveEffectiveAcademicProfile,
+} from '@/lib/academicGrade';
 import { CURRENT_PRIVACY_POLICY_VERSION, CURRENT_TERMS_VERSION } from '@/lib/legal';
 import { clearScratchAttemptsForUser } from '@/lib/scratchPaperStorage';
 import { useRouter } from 'next/navigation';
@@ -29,12 +36,19 @@ interface UserData {
   legalAgreedAt?: string;
   isAdmin?: boolean;
   appAccess?: boolean;
+  roleCategory?: AcademicRoleCategory;
+  entryYearCode?: number | null;
+  cohortYear?: number | null;
+  roleCategoryOverridden?: boolean;
 }
 
 interface AuthContextType {
   user: UserData | null;
   loading: boolean;
   isAdmin: boolean;
+  academicYear: number;
+  studentGrade: number | null;
+  isTeacher: boolean;
   loginWithGoogle: () => Promise<void>;
   loginForEmulator?: () => Promise<void>;
   loginForAdminEmulator?: () => Promise<void>;
@@ -47,6 +61,9 @@ const AuthContext = createContext<AuthContextType>({
   user: null,
   loading: true,
   isAdmin: false,
+  academicYear: DEFAULT_ACADEMIC_YEAR,
+  studentGrade: null,
+  isTeacher: false,
   loginWithGoogle: async () => {},
   logout: async () => {},
   agreeToTerms: async () => {},
@@ -60,13 +77,14 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [academicYear, setAcademicYear] = useState<number>(DEFAULT_ACADEMIC_YEAR);
   const router = useRouter();
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
         // ドメイン制限チェック
-        const email = firebaseUser.email || "";
+        const email = firebaseUser.email || '';
         const isAllowedDomain = email.endsWith('@shibaurafzk.com');
         let tokenResult = await firebaseUser.getIdTokenResult(true);
         let isIndividualAllowed = tokenResult.claims.admin === true || tokenResult.claims.appAccess === true;
@@ -86,7 +104,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         if (!isAllowedDomain && !isIndividualAllowed) {
-          console.warn("Unauthorized domain. Signing out.");
+          console.warn('Unauthorized domain. Signing out.');
           await firebaseSignOut(auth);
           setError('@shibaurafzk.com のGoogleアカウント、または管理者が許可したGoogleアカウントでログインしてください。');
           setUser(null);
@@ -96,10 +114,19 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         try {
-          // Check if user exists in Firestore
+          // Check if user exists in Firestore and read academic year config
           const userRef = doc(db, 'users', firebaseUser.uid);
-          const userSnap = await getDoc(userRef);
+          const [userSnap, academicSnap] = await Promise.all([
+            getDoc(userRef),
+            getDoc(doc(db, 'config', 'academic')).catch(() => null),
+          ]);
+          const resolvedAcademicYear =
+            academicSnap && academicSnap.exists()
+              ? normalizeAcademicYear(academicSnap.data()?.currentAcademicYear)
+              : DEFAULT_ACADEMIC_YEAR;
+          setAcademicYear(resolvedAcademicYear);
 
+          const emailClassification = classifyAccountByEmail(firebaseUser.email);
           const userData: UserData = {
             uid: firebaseUser.uid,
             email: firebaseUser.email || '',
@@ -110,7 +137,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           let finalUserData: any;
 
           if (!userSnap.exists()) {
-            // Create new user profile
+            // Create new user profile with email-derived academic classification
             finalUserData = {
               ...userData,
               createdAt: new Date().toISOString(),
@@ -121,20 +148,42 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
               privacyPolicyVersion: null,
               legalAgreedAt: null,
               isAdmin: false,
+              roleCategory: emailClassification.roleCategory,
+              entryYearCode: emailClassification.entryYearCode,
+              cohortYear: emailClassification.cohortYear,
             };
             await setDoc(userRef, finalUserData);
           } else {
-            // Update last login
+            // Update last login and backfill academic classification if not yet populated
+            const existingData = userSnap.data() || {};
+            const effectiveProfile = resolveEffectiveAcademicProfile(existingData, firebaseUser.email);
+            const canClientBackfillAcademic =
+              (existingData.roleCategory === undefined || existingData.roleCategory === null)
+              && existingData.roleCategoryOverridden !== true;
+
             finalUserData = {
               ...userData,
-              ...userSnap.data()
+              ...existingData,
+              roleCategory: effectiveProfile.roleCategory,
+              entryYearCode: effectiveProfile.entryYearCode,
+              cohortYear: effectiveProfile.cohortYear,
+              roleCategoryOverridden: effectiveProfile.overridden,
             };
             if (finalUserData.xp === undefined) finalUserData.xp = 0;
             if (finalUserData.icon === undefined) finalUserData.icon = '📐';
             if (finalUserData.hasAgreedToTerms === undefined) finalUserData.hasAgreedToTerms = false;
-            const lastLogin = finalUserData.lastLoginAt ? new Date(finalUserData.lastLoginAt).getTime() : 0;
-            if (Date.now() - lastLogin > 3_600_000) {
-              await setDoc(userRef, { lastLoginAt: userData.lastLoginAt }, { merge: true });
+            const lastLogin = existingData.lastLoginAt ? new Date(existingData.lastLoginAt).getTime() : 0;
+            const shouldWriteLastLogin = Date.now() - lastLogin > 3_600_000;
+            if (canClientBackfillAcademic || shouldWriteLastLogin) {
+              const mergeUpdates: Record<string, unknown> = {
+                lastLoginAt: userData.lastLoginAt,
+              };
+              if (canClientBackfillAcademic) {
+                mergeUpdates.roleCategory = emailClassification.roleCategory;
+                mergeUpdates.entryYearCode = emailClassification.entryYearCode;
+                mergeUpdates.cohortYear = emailClassification.cohortYear;
+              }
+              await setDoc(userRef, mergeUpdates, { merge: true });
             }
           }
 
@@ -145,7 +194,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
           setUser({ ...finalUserData, isAdmin: adminClaim, appAccess: !!tokenResult.claims.appAccess } as UserData);
           setError(null);
         } catch (err) {
-          console.error("Firestore user fetch/create error:", err);
+          console.error('Firestore user fetch/create error:', err);
           setError(`ユーザー情報の取得に失敗しました。: ${String(err)}`);
         }
       } else {
@@ -163,14 +212,14 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     setLoading(true);
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({
-      hd: 'shibaurafzk.com' // Hint to Google sign-in to prefer this domain
+      hd: 'shibaurafzk.com', // Hint to Google sign-in to prefer this domain
     });
 
     try {
       await signInWithPopup(auth, provider);
       router.push('/');
     } catch (err: any) {
-      console.error("Login popup error:", err);
+      console.error('Login popup error:', err);
       // Ignore user-closed popup error
       if (err.code !== 'auth/popup-closed-by-user') {
         setError(err.message || 'ログインに失敗しました。');
@@ -184,10 +233,8 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     setError(null);
     setLoading(true);
     try {
-      // Dynamic import to avoid including these in production bundle directly if we can, 
-      // but it's simpler to just require them or import at top. Let's just use regular import logic.
       const { signInWithEmailAndPassword, createUserWithEmailAndPassword } = await import('firebase/auth');
-      const testEmail = 'test@shibaurafzk.com';
+      const testEmail = 'g26test@shibaurafzk.com';
       const testPass = 'emulator-test-password';
       try {
         await signInWithEmailAndPassword(auth, testEmail, testPass);
@@ -199,7 +246,6 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
             if (createErr.code !== 'auth/email-already-in-use') {
               throw createErr;
             }
-            // If already in use, someone else might have created it between our sign-in attempt and create attempt
             await signInWithEmailAndPassword(auth, testEmail, testPass);
           }
         } else {
@@ -208,7 +254,7 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
       }
       router.push('/');
     } catch (err: any) {
-      console.error("Emulator Login error:", err);
+      console.error('Emulator Login error:', err);
       setError(err.message || 'エミュレータログインに失敗しました。');
       setLoading(false);
     }
@@ -261,13 +307,37 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
         await setDoc(userRef, agreement, { merge: true });
         setUser({ ...user, ...agreement });
       } catch (err) {
-        console.error("Failed to update agreement status", err);
+        console.error('Failed to update agreement status', err);
       }
     }
   };
 
+  const effectiveAcademicProfile = user
+    ? resolveEffectiveAcademicProfile(user as unknown as Record<string, unknown>, user.email)
+    : null;
+  const isTeacher = effectiveAcademicProfile?.roleCategory === 'teacher';
+  const studentGrade =
+    effectiveAcademicProfile?.roleCategory === 'student'
+      ? calculateStudentGrade(effectiveAcademicProfile.cohortYear, academicYear)
+      : null;
+
   return (
-    <AuthContext.Provider value={{ user, loading, isAdmin, loginWithGoogle, loginForEmulator, loginForAdminEmulator, logout, agreeToTerms, error }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        loading,
+        isAdmin,
+        academicYear,
+        studentGrade,
+        isTeacher,
+        loginWithGoogle,
+        loginForEmulator,
+        loginForAdminEmulator,
+        logout,
+        agreeToTerms,
+        error,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

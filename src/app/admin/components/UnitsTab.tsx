@@ -7,11 +7,13 @@ import { Trash2, RefreshCw, Eye, EyeOff } from 'lucide-react';
 import { MathDisplay } from '@/components/MathDisplay';
 import { UserAvatarIcon } from '@/components/UserAvatarIcon';
 import { normalizeMathSubject } from '@/lib/mathSubjects';
+import { formatGradeLabel, normalizeUnitGrade } from '@/lib/academicGrade';
 import WrittenLessonMetadataEditor, { type WrittenLessonMetadata } from './WrittenLessonMetadataEditor';
 
 interface UnitsTabProps {
   units: any[];
   loading: boolean;
+  selectedGrade?: number | 'all';
   unitFilterSubject: string;
   setUnitFilterSubject: (v: string) => void;
   unitFilterCategory: string;
@@ -27,16 +29,17 @@ interface UnitsTabProps {
 }
 
 export default function UnitsTab({
-  units, loading,
+  units, loading, selectedGrade = 'all',
   unitFilterSubject, setUnitFilterSubject,
   unitFilterCategory, setUnitFilterCategory,
   onDeleteUnit, onDeleteQuestion, onToggleQuestionActive, onToggleUnitQuestionsActive, onSaveAnalysisLesson,
   updatingQuestionKeys, updatingUnitIds, onRefresh,
 }: UnitsTabProps) {
   const filteredUnits = units.filter(u => {
+    const gMatch = selectedGrade === 'all' || normalizeUnitGrade(u.grade, 1) === selectedGrade;
     const sMatch = unitFilterSubject === 'all' || normalizeMathSubject(u.subject) === unitFilterSubject;
     const cMatch = unitFilterCategory === 'all' || (u.category || 'その他') === unitFilterCategory;
-    return sMatch && cMatch;
+    return gMatch && sMatch && cMatch;
   });
 
   const formatEventDate = (value: any) => {
@@ -119,6 +122,9 @@ export default function UnitsTab({
           <CardHeader className="flex flex-col gap-4 border-b bg-gray-50 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-bold rounded">
+                  {formatGradeLabel(normalizeUnitGrade(unit.grade, 1))}
+                </span>
                 <span className="px-2 py-0.5 bg-primary/10 text-primary text-[10px] font-bold rounded uppercase">
                   {normalizeMathSubject(unit.subject) || unit.subject || '不明'}
                 </span>

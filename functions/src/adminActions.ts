@@ -2,6 +2,19 @@ import * as functions from "firebase-functions/v1";
 import * as admin from "firebase-admin";
 import { FieldPath, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { publicRankingName } from "./publicRankingName";
+import {
+  AcademicRoleCategory,
+  calculateStudentGrade,
+  classifyAccountByEmail,
+  globalStatsDocId,
+  kanjiBattleLeaderboardDocId,
+  kanjiLeaderboardDocId,
+  normalizeAcademicYear,
+  normalizeUnitGrade,
+  overallLeaderboardDocId,
+  resolveEffectiveAcademicProfile,
+  SUPPORTED_GRADES,
+} from "./academicGrade";
 
 const db = () => admin.firestore();
 
@@ -174,12 +187,11 @@ export const adminUpdateUserXp = functions
     const updatedAt = new Date().toISOString();
 
     const userRef = db().doc(`users/${uid}`);
-    const leaderboardRef = db().doc("leaderboards/overall");
 
     await db().runTransaction(async (transaction) => {
-      const [userSnap, leaderboardSnap] = await Promise.all([
+      const [userSnap, academicSnap] = await Promise.all([
         transaction.get(userRef),
-        transaction.get(leaderboardRef),
+        transaction.get(db().doc("config/academic")),
       ]);
 
       if (!userSnap.exists) {
@@ -187,6 +199,18 @@ export const adminUpdateUserXp = functions
       }
 
       const userData = userSnap.data() || {};
+      const currentAcademicYear = normalizeAcademicYear(
+        academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+      );
+      const effectiveAcademic = resolveEffectiveAcademicProfile(userData);
+      const isTeacherAccount = effectiveAcademic.roleCategory === "teacher";
+      const targetGrade = normalizeUnitGrade(
+        calculateStudentGrade(effectiveAcademic.cohortYear, currentAcademicYear),
+        1,
+      );
+      const leaderboardRef = db().doc(`leaderboards/${overallLeaderboardDocId(targetGrade)}`);
+      const leaderboardSnap = await transaction.get(leaderboardRef);
+
       transaction.update(userRef, {
         xp: newXp,
         level: levelData.level,
@@ -201,7 +225,18 @@ export const adminUpdateUserXp = functions
       const isRanked = Array.isArray(currentRankings)
         && currentRankings.some((entry: Record<string, unknown>) => entry?.uid === uid);
       const totalScore = Math.max(0, Number(userData.totalScore) || 0);
-      if (isRanked || totalScore > 0 || newXp > 0) {
+      if (isTeacherAccount) {
+        if (isRanked && Array.isArray(currentRankings)) {
+          transaction.set(
+            leaderboardRef,
+            {
+              rankings: currentRankings.filter((entry: Record<string, unknown>) => entry?.uid !== uid),
+              updatedAt,
+            },
+            { merge: true }
+          );
+        }
+      } else if (isRanked || totalScore > 0 || newXp > 0) {
         const nextRankings = syncOverallLeaderboardEntry(currentRankings, {
           uid,
           name: String(userData.displayName || userData.name || ""),
@@ -324,14 +359,25 @@ export const adminDeleteAttempts = functions
     if (affectedUids.length > 0) {
       const updatedAt = now.toDate().toISOString();
       await db().runTransaction(async (transaction) => {
-        const leaderboardRef = db().doc("leaderboards/overall");
         const userRefs = affectedUids.map((uid) => db().doc(`users/${uid}`));
-        const [leaderboardSnap, ...userSnaps] = await Promise.all([
-          transaction.get(leaderboardRef),
-          ...userRefs.map((ref) => transaction.get(ref)),
+        const lbRefs = SUPPORTED_GRADES.map((g) => db().doc(`leaderboards/${overallLeaderboardDocId(g)}`));
+        const [academicSnap, lbSnaps, userSnaps] = await Promise.all([
+          transaction.get(db().doc("config/academic")),
+          Promise.all(lbRefs.map((ref) => transaction.get(ref))),
+          Promise.all(userRefs.map((ref) => transaction.get(ref))),
         ]);
 
-        let rankings = leaderboardSnap.exists ? leaderboardSnap.data()?.rankings : [];
+        const currentAcademicYear = normalizeAcademicYear(
+          academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+        );
+        const rankingsByGrade = new Map<number, unknown[]>();
+        const dirtyGrades = new Set<number>();
+        SUPPORTED_GRADES.forEach((g, idx) => {
+          const snap = lbSnaps[idx];
+          if (snap.exists && Array.isArray(snap.data()?.rankings)) {
+            rankingsByGrade.set(g, [...snap.data()!.rankings]);
+          }
+        });
 
         userSnaps.forEach((userSnap, index) => {
           if (!userSnap.exists) return;
@@ -359,30 +405,50 @@ export const adminDeleteAttempts = functions
             title: levelData.title,
           });
 
-          const isRanked = Array.isArray(rankings)
-            && rankings.some((entry: Record<string, unknown>) => entry?.uid === uid);
-          if (isRanked) {
-            rankings = syncOverallLeaderboardEntry(rankings, {
-              uid,
-              name: String(userData.displayName || userData.name || ""),
-              totalScore: Math.max(0, Number(userData.totalScore) || 0),
-              xp: newXp,
-              icon: String(userData.icon || "📐"),
-              level: levelData.level,
-            });
+          const effectiveAcademic = resolveEffectiveAcademicProfile(userData);
+          const isTeacherAccount = effectiveAcademic.roleCategory === "teacher";
+          const userGrade = normalizeUnitGrade(
+            calculateStudentGrade(effectiveAcademic.cohortYear, currentAcademicYear),
+            1,
+          );
+          const gradeRankings = rankingsByGrade.get(userGrade);
+          if (!gradeRankings) return;
+
+          const isRanked = gradeRankings.some(
+            (entry) => (entry as Record<string, unknown>)?.uid === uid,
+          );
+          if (isRanked && isTeacherAccount) {
+            rankingsByGrade.set(
+              userGrade,
+              gradeRankings.filter((entry) => (entry as Record<string, unknown>)?.uid !== uid),
+            );
+            dirtyGrades.add(userGrade);
+          } else if (isRanked) {
+            rankingsByGrade.set(
+              userGrade,
+              syncOverallLeaderboardEntry(gradeRankings, {
+                uid,
+                name: String(userData.displayName || userData.name || ""),
+                totalScore: Math.max(0, Number(userData.totalScore) || 0),
+                xp: newXp,
+                icon: String(userData.icon || "📐"),
+                level: levelData.level,
+              }),
+            );
+            dirtyGrades.add(userGrade);
           }
         });
 
-        if (leaderboardSnap.exists && Array.isArray(rankings)) {
-          transaction.set(
-            leaderboardRef,
-            {
-              rankings,
-              updatedAt,
-            },
-            { merge: true }
-          );
-        }
+        dirtyGrades.forEach((g) => {
+          const updatedRankings = rankingsByGrade.get(g);
+          if (updatedRankings) {
+            transaction.set(
+              db().doc(`leaderboards/${overallLeaderboardDocId(g)}`),
+              { rankings: updatedRankings, updatedAt },
+              { merge: true },
+            );
+          }
+        });
       });
     }
 
@@ -430,10 +496,18 @@ export const adminResetAllData = functions
       deleteCollectionGroupDocs("writtenAttemptLimits"),
     ]);
 
-    await db().doc("stats/global").set({
+    const statsBatch = db().batch();
+    for (const g of SUPPORTED_GRADES) {
+      statsBatch.set(db().doc(`stats/${globalStatsDocId(g)}`), {
+        totalParticipants: 0,
+        updatedAt: nowIso,
+      });
+    }
+    statsBatch.set(db().doc("stats/global"), {
       totalParticipants: 0,
       updatedAt: nowIso,
     });
+    await statsBatch.commit();
 
     const usersSnap = await db().collection("users").select("learningGeneration").get();
     for (const chunk of chunkArray(usersSnap.docs, 400)) {
@@ -534,13 +608,32 @@ export const adminResetAllKanjiData = functions
       }
     }
 
-    const usersSnap = await db().collection("users").select("uid").get();
+    const targetGrade = normalizeUnitGrade(payload.grade, 1);
+    const resetAllGrades = payload.allGrades === true;
+    const academicSnap = await db().doc("config/academic").get();
+    const currentAcademicYear = normalizeAcademicYear(
+      academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+    );
+
+    const usersSnap = await db()
+      .collection("users")
+      .select("uid", "email", "roleCategory", "entryYearCode", "cohortYear", "roleCategoryOverridden")
+      .get();
     const completedAt = new Date().toISOString();
     const archivedAt = typeof archive.archivedAt === "string" && archive.archivedAt
       ? archive.archivedAt
       : completedAt;
 
-    for (const chunk of chunkArray(usersSnap.docs, 400)) {
+    const targetUserDocs = resetAllGrades
+      ? usersSnap.docs
+      : usersSnap.docs.filter((userDoc) => {
+          const data = userDoc.data() || {};
+          const academic = resolveEffectiveAcademicProfile(data, data.email);
+          if (academic.roleCategory === "teacher") return false;
+          return calculateStudentGrade(academic.cohortYear, currentAcademicYear) === targetGrade;
+        });
+
+    for (const chunk of chunkArray(targetUserDocs, 400)) {
       const batch = db().batch();
       chunk.forEach((userDoc) => {
         const certifiedUser = certifiedUsers.get(userDoc.id);
@@ -588,16 +681,398 @@ export const adminResetAllKanjiData = functions
     }
 
     const lbBatch = db().batch();
-    lbBatch.set(db().doc("leaderboards/kanji"), { rankings: [], updatedAt: completedAt }, { merge: true });
-    lbBatch.set(db().doc("leaderboards/kanjiBattle"), { rankings: [], updatedAt: completedAt }, { merge: true });
+    if (resetAllGrades) {
+      for (const g of SUPPORTED_GRADES) {
+        lbBatch.set(db().doc(`leaderboards/${kanjiLeaderboardDocId(g)}`), { rankings: [], updatedAt: completedAt }, { merge: true });
+        lbBatch.set(db().doc(`leaderboards/${kanjiBattleLeaderboardDocId(g)}`), { rankings: [], updatedAt: completedAt }, { merge: true });
+      }
+    } else {
+      lbBatch.set(db().doc(`leaderboards/${kanjiLeaderboardDocId(targetGrade)}`), { rankings: [], updatedAt: completedAt }, { merge: true });
+      lbBatch.set(db().doc(`leaderboards/${kanjiBattleLeaderboardDocId(targetGrade)}`), { rankings: [], updatedAt: completedAt }, { merge: true });
+    }
     lbBatch.update(archiveRef, { resetCompletedAt: completedAt });
     await lbBatch.commit();
 
     return {
       success: true,
       alreadyCompleted: false,
-      resetUserCount: usersSnap.size,
+      grade: resetAllGrades ? null : targetGrade,
+      resetUserCount: targetUserDocs.length,
       certifiedCount: certifiedUsers.size,
       completedAt,
+    };
+  });
+
+export type AcademicOverridePayload = {
+  roleCategory: AcademicRoleCategory;
+  entryYearCode: number | null;
+  cohortYear: number | null;
+  roleCategoryOverridden: boolean;
+};
+
+export function buildAdminAcademicProfileOverride(
+  email: unknown,
+  mode: unknown,
+  rawEntryYearCode?: unknown,
+): AcademicOverridePayload {
+  if (mode === "auto") {
+    const autoClassified = classifyAccountByEmail(email);
+    return {
+      ...autoClassified,
+      roleCategoryOverridden: false,
+    };
+  }
+  if (mode === "teacher") {
+    return {
+      roleCategory: "teacher",
+      entryYearCode: null,
+      cohortYear: null,
+      roleCategoryOverridden: true,
+    };
+  }
+  if (mode === "student") {
+    const code = Number(rawEntryYearCode);
+    if (!Number.isInteger(code) || code < 0 || code > 99) {
+      throw new functions.https.HttpsError(
+        "invalid-argument",
+        "入学年度コードは 0〜99 の整数（例: 26）で指定してください。",
+      );
+    }
+    return {
+      roleCategory: "student",
+      entryYearCode: code,
+      cohortYear: 2000 + code,
+      roleCategoryOverridden: true,
+    };
+  }
+  throw new functions.https.HttpsError(
+    "invalid-argument",
+    "mode は 'auto' | 'student' | 'teacher' のいずれかを指定してください。",
+  );
+}
+
+export const adminSetUserAcademicProfile = functions
+  .region("us-central1")
+  .https.onCall(async (data, context) => {
+    assertAdmin(context);
+
+    const payload = (data || {}) as Record<string, unknown>;
+    const uid = parseDocSegment(payload.uid, "uid");
+    const updatedAt = new Date().toISOString();
+
+    const userRef = db().doc(`users/${uid}`);
+    const allLbRefs = [
+      ...SUPPORTED_GRADES.map((g) => db().doc(`leaderboards/${overallLeaderboardDocId(g)}`)),
+      ...SUPPORTED_GRADES.map((g) => db().doc(`leaderboards/${kanjiLeaderboardDocId(g)}`)),
+      ...SUPPORTED_GRADES.map((g) => db().doc(`leaderboards/${kanjiBattleLeaderboardDocId(g)}`)),
+    ];
+
+    let applied: AcademicOverridePayload | null = null;
+
+    await db().runTransaction(async (transaction) => {
+      const [userSnap, academicSnap, ...lbSnaps] = await Promise.all([
+        transaction.get(userRef),
+        transaction.get(db().doc("config/academic")),
+        ...allLbRefs.map((ref) => transaction.get(ref)),
+      ]);
+
+      if (!userSnap.exists) {
+        throw new functions.https.HttpsError("not-found", "対象ユーザーが見つかりません。");
+      }
+
+      const currentAcademicYear = normalizeAcademicYear(
+        academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+      );
+      const userData = userSnap.data() || {};
+      applied = buildAdminAcademicProfileOverride(
+        userData.email,
+        payload.mode,
+        payload.entryYearCode,
+      );
+
+      transaction.update(userRef, {
+        roleCategory: applied.roleCategory,
+        entryYearCode: applied.entryYearCode,
+        cohortYear: applied.cohortYear,
+        roleCategoryOverridden: applied.roleCategoryOverridden,
+        updatedAt,
+      });
+
+      if (applied.roleCategory === "teacher") {
+        allLbRefs.forEach((lbRef, index) => {
+          const lbSnap = lbSnaps[index];
+          if (!lbSnap.exists) return;
+          const rankings = lbSnap.data()?.rankings;
+          if (
+            Array.isArray(rankings) &&
+            rankings.some((entry: Record<string, unknown>) => entry?.uid === uid)
+          ) {
+            transaction.set(
+              lbRef,
+              {
+                rankings: rankings.filter((entry: Record<string, unknown>) => entry?.uid !== uid),
+                updatedAt,
+              },
+              { merge: true },
+            );
+          }
+        });
+      } else {
+        const targetGrade = normalizeUnitGrade(
+          calculateStudentGrade(applied.cohortYear, currentAcademicYear),
+          1,
+        );
+        const targetOverallDocId = overallLeaderboardDocId(targetGrade);
+        // Remove stale entries from other grade leaderboards (overall, kanji, kanjiBattle)
+        const gradeCount = SUPPORTED_GRADES.length;
+        SUPPORTED_GRADES.forEach((g, idx) => {
+          if (g === targetGrade) return;
+          for (const offset of [0, gradeCount, gradeCount * 2]) {
+            const snapIndex = offset + idx;
+            const lbSnap = lbSnaps[snapIndex];
+            if (!lbSnap || !lbSnap.exists) continue;
+            const rankings = lbSnap.data()?.rankings;
+            if (
+              Array.isArray(rankings) &&
+              rankings.some((entry: Record<string, unknown>) => entry?.uid === uid)
+            ) {
+              transaction.set(
+                allLbRefs[snapIndex],
+                {
+                  rankings: rankings.filter((entry: Record<string, unknown>) => entry?.uid !== uid),
+                  updatedAt,
+                },
+                { merge: true },
+              );
+            }
+          }
+        });
+        const totalScore = Math.max(0, Number(userData.totalScore) || 0);
+        const xp = Math.max(0, Number(userData.xp) || 0);
+        if (totalScore > 0 || xp > 0) {
+          const levelData = calculateMathLevelData(xp);
+          const targetIdx = SUPPORTED_GRADES.indexOf(targetGrade as (typeof SUPPORTED_GRADES)[number]);
+          const targetSnap = targetIdx >= 0 ? lbSnaps[targetIdx] : null;
+          const currentRankings = targetSnap && targetSnap.exists ? targetSnap.data()?.rankings : [];
+          const nextRankings = syncOverallLeaderboardEntry(currentRankings, {
+            uid,
+            name: String(userData.displayName || userData.name || ""),
+            totalScore,
+            xp,
+            icon: String(userData.icon || "📐"),
+            level: levelData.level,
+          });
+          transaction.set(
+            db().doc(`leaderboards/${targetOverallDocId}`),
+            {
+              rankings: nextRankings,
+              updatedAt,
+            },
+            { merge: true },
+          );
+        }
+      }
+    });
+
+    return {
+      success: true,
+      uid,
+      ...(applied || {}),
+    };
+  });
+
+export function validateAcademicRolloverRequest(
+  currentAcademicYear: number,
+  payload: Record<string, unknown>,
+): { targetAcademicYear: number } {
+  const safeCurrent = normalizeAcademicYear(currentAcademicYear);
+  const targetRaw =
+    payload.targetAcademicYear === undefined || payload.targetAcademicYear === null
+      ? safeCurrent + 1
+      : Number(payload.targetAcademicYear);
+  if (!Number.isInteger(targetRaw) || targetRaw < 2020 || targetRaw > 2100) {
+    throw new functions.https.HttpsError(
+      "invalid-argument",
+      "移行先年度は 2020〜2100 の整数で指定してください。",
+    );
+  }
+  if (targetRaw <= safeCurrent) {
+    throw new functions.https.HttpsError(
+      "invalid-argument",
+      `移行先年度（${targetRaw}）は現在の年度（${safeCurrent}）より大きい年度を指定してください。`,
+    );
+  }
+  const expectedPhrase = `ROLLOVER-${targetRaw}`;
+  if (String(payload.confirmPhrase || "").trim() !== expectedPhrase) {
+    throw new functions.https.HttpsError(
+      "invalid-argument",
+      `確認フレーズが一致しません。「${expectedPhrase}」を入力してください。`,
+    );
+  }
+  return { targetAcademicYear: targetRaw };
+}
+
+export const adminRolloverAcademicYear = functions
+  .region("us-central1")
+  .runWith({ timeoutSeconds: 540, memory: "512MB" })
+  .https.onCall(async (data, context) => {
+    const actorUid = assertAdmin(context);
+    const payload = (data || {}) as Record<string, unknown>;
+    const now = Timestamp.now();
+    const nowIso = now.toDate().toISOString();
+
+    const academicRef = db().doc("config/academic");
+    const academicSnap = await academicRef.get();
+    const previousAcademicYear = normalizeAcademicYear(
+      academicSnap.exists ? academicSnap.data()?.currentAcademicYear : undefined,
+    );
+    const { targetAcademicYear } = validateAcademicRolloverRequest(previousAcademicYear, payload);
+
+    // 1. Archive existing active grade leaderboards
+    const lbSnap = await db().collection("leaderboards").get();
+    const activeGradeLbIds = new Set<string>(
+      SUPPORTED_GRADES.flatMap((g) => [
+        overallLeaderboardDocId(g),
+        kanjiLeaderboardDocId(g),
+        kanjiBattleLeaderboardDocId(g),
+      ]),
+    );
+    const archiveWrites: Array<{ id: string; data: Record<string, unknown> }> = [];
+    for (const docSnap of lbSnap.docs) {
+      if (!activeGradeLbIds.has(docSnap.id)) continue;
+      const docData = docSnap.data() || {};
+      if (!Array.isArray(docData.rankings) || docData.rankings.length === 0) continue;
+      archiveWrites.push({
+        id: `archive_${previousAcademicYear}_${docSnap.id}`,
+        data: {
+          ...docData,
+          sourceLeaderboardId: docSnap.id,
+          academicYear: previousAcademicYear,
+          archivedAt: nowIso,
+          archivedBy: actorUid,
+        },
+      });
+    }
+    for (const chunk of chunkArray(archiveWrites, 400)) {
+      const batch = db().batch();
+      chunk.forEach((item) => batch.set(db().doc(`leaderboards/${item.id}`), item.data));
+      await batch.commit();
+    }
+
+    // 2. Record rollover event (resets BigQuery derived table window)
+    await db()
+      .collection("analytics_events")
+      .doc(`rollover_${previousAcademicYear}_to_${targetAcademicYear}_${now.toMillis()}`)
+      .set({
+        eventType: "ACADEMIC_YEAR_ROLLOVER",
+        eventVersion: 1,
+        occurredAt: now,
+        logicalDate: buildTokyoLogicalDate(now.toDate()),
+        previousAcademicYear,
+        targetAcademicYear,
+        source: "adminRolloverAcademicYear",
+        actor: actorUid,
+      });
+
+    // 3. Delete per-user subcollections
+    const [deletedAttempts, deletedWrongs, deletedWrittenLimits] = await Promise.all([
+      deleteCollectionGroupDocs("attempts"),
+      deleteCollectionGroupDocs("wrong_answers"),
+      deleteCollectionGroupDocs("writtenAttemptLimits"),
+    ]);
+
+    // 4. Reset all users (including unlockedIcons and kanjiSeasonBadges)
+    const usersSnap = await db().collection("users").select("learningGeneration").get();
+    for (const chunk of chunkArray(usersSnap.docs, 400)) {
+      const batch = db().batch();
+      chunk.forEach((userDoc) => {
+        const previousGeneration = Math.max(1, Number(userDoc.data()?.learningGeneration) || 1);
+        batch.update(userDoc.ref, {
+          xp: 0,
+          level: 1,
+          title: "算数卒業生",
+          icon: "📐",
+          progressPercent: 0,
+          currentLevelXp: 0,
+          nextLevelXp: calculateMathXpForNextLevel(1),
+          totalScore: 0,
+          unitStats: {},
+          hasParticipated: false,
+          learningGeneration: previousGeneration + 1,
+          learningResetAt: now,
+          writtenStats: FieldValue.delete(),
+          unlockedIcons: FieldValue.delete(),
+          learningDailyV1: FieldValue.delete(),
+          lastAttemptTimes: FieldValue.delete(),
+          integrityGuardV1: FieldValue.delete(),
+          kanjiXp: 0,
+          kanjiLevel: 1,
+          kanjiTotalScore: 0,
+          kanjiTitle: FieldValue.delete(),
+          kanjiProgressPercent: FieldValue.delete(),
+          kanjiCurrentLevelXp: FieldValue.delete(),
+          kanjiNextLevelXp: FieldValue.delete(),
+          kanjiUnitStats: FieldValue.delete(),
+          kanjiUpdatedAt: FieldValue.delete(),
+          kanjiIcon: FieldValue.delete(),
+          kanjiBattleStats: { wins: 0, xp: 0, totalBattles: 0 },
+          kanjiBattleWins: 0,
+          kanjiBattleXp: 0,
+          kanjiSeasonBadges: FieldValue.delete(),
+          kanjiSeason1Badge: FieldValue.delete(),
+          kanjiSeason1Certified: FieldValue.delete(),
+          updatedAt: nowIso,
+        });
+      });
+      await batch.commit();
+    }
+
+    // 5. Clear active grade leaderboards and kanji season docs (keep archive_* docs)
+    const docsToDelete = lbSnap.docs.filter((docSnap) => {
+      const id = docSnap.id;
+      if (id.startsWith("archive_")) return false;
+      return activeGradeLbIds.has(id) || /^kanjiSeason\d+_g\d+$/.test(id) || id === "overall" || id === "kanji" || id === "kanjiBattle";
+    });
+    for (const chunk of chunkArray(docsToDelete, 400)) {
+      const batch = db().batch();
+      chunk.forEach((docSnap) => batch.delete(docSnap.ref));
+      await batch.commit();
+    }
+
+    // 6. Reset grade stats counters
+    const statsBatch = db().batch();
+    for (const g of SUPPORTED_GRADES) {
+      statsBatch.set(db().doc(`stats/${globalStatsDocId(g)}`), {
+        totalParticipants: 0,
+        updatedAt: nowIso,
+      });
+    }
+    statsBatch.set(db().doc("stats/global"), {
+      totalParticipants: 0,
+      updatedAt: nowIso,
+    });
+    await statsBatch.commit();
+
+    // 7. Advance currentAcademicYear
+    await academicRef.set(
+      {
+        currentAcademicYear: targetAcademicYear,
+        previousAcademicYear,
+        rolledOverAt: nowIso,
+        updatedAt: nowIso,
+        updatedBy: actorUid,
+      },
+      { merge: true },
+    );
+
+    return {
+      success: true,
+      previousAcademicYear,
+      currentAcademicYear: targetAcademicYear,
+      archivedLeaderboardCount: archiveWrites.length,
+      resetUserCount: usersSnap.size,
+      deletedAttempts,
+      deletedWrongs,
+      deletedWrittenLimits,
     };
   });

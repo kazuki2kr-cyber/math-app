@@ -1,5 +1,5 @@
 import { getMathDashboardUnits, isMathSubjectValue } from '@/lib/dashboardUnits';
-import { getImportSubjectMetadata, getImportedUnitId, normalizeMathSubject } from '@/lib/mathSubjects';
+import { getImportSubjectMetadata, getImportedKanjiUnitId, getImportedUnitId, normalizeMathSubject } from '@/lib/mathSubjects';
 
 describe('math dashboard unit filtering', () => {
   test('公開中の問題が0問になった単元を非表示にする', () => {
@@ -64,5 +64,20 @@ describe('math dashboard unit filtering', () => {
     ];
 
     expect(getMathDashboardUnits(units).map(unit => unit.id)).toEqual(['solo']);
+  });
+
+  test('学年ごとの単元フィルタと中2以降の単元IDプレフィックスが機能する', () => {
+    const units = [
+      { id: 'u1', subject: '数学' },
+      { id: 'u2', subject: '数学', grade: 1 },
+      { id: 'g2__u1', subject: '数学', grade: 2 },
+    ];
+    expect(getMathDashboardUnits(units, 1).map(u => u.id)).toEqual(['u1', 'u2']);
+    expect(getMathDashboardUnits(units, 2).map(u => u.id)).toEqual(['g2__u1']);
+    expect(getImportedUnitId('数学甲', '1.正負の数', 1)).toBe('1.正負の数');
+    expect(getImportedUnitId('数学甲', '1.式の計算', 2)).toBe('g2__1.式の計算');
+    expect(getImportedUnitId('数学乙', '1.式の計算', 2)).toBe('g2__数学乙__1.式の計算');
+    expect(getImportedKanjiUnitId('4級第1回', 1)).toBe('4級第1回');
+    expect(getImportedKanjiUnitId('4級第1回', 2)).toBe('g2__4級第1回');
   });
 });
