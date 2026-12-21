@@ -19,7 +19,7 @@ service cloud.firestore {
     function isSchoolAccount() {
       return request.auth != null
         && request.auth.token.email is string
-        && request.auth.token.email.matches('.*@shibaurafzk\\.com$');
+        && request.auth.token.email.lower().matches('.*@shibaurafzk\\.com$');
     }
 
     function isAppUser() {
@@ -29,18 +29,45 @@ service cloud.firestore {
           || isSchoolAccount());
     }
 
-    // ------------------------------------------
-    // 1. Users コレクション
-    // ------------------------------------------
-    match /users/{userId} {
-      // 本人または管理者のみ読み取り可能
-      allow read: if (isOwner(userId) && isAppUser()) || isAdmin();
+    function isStudentTokenEmail() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().matches('^g[0-9]{2}[^@]*@shibaurafzk\\.com$');
+    }
 
-      // プロフィールの作成（新規登録時）。実績や成績を初期データへ混入させない。
-      allow create: if isAdmin()
-        || (isOwner(userId)
-            && isAppUser()
-            && request.resource.data.keys().hasOnly([
+    function tokenEmailEntryYearCode() {
+      return int(request.auth.token.email[1:2]) * 10
+        + int(request.auth.token.email[2:3]);
+    }
+
+    function isValidEmailDerivedAcademicFields(data) {
+      return isStudentTokenEmail()
+        ? (data.roleCategory == 'student'
+            && data.entryYearCode is int
+            && data.entryYearCode == tokenEmailEntryYearCode()
+            && data.cohortYear is int
+            && data.cohortYear == 2000 + data.entryYearCode)
+        : (data.roleCategory == 'teacher'
+            && data.entryYearCode == null
+            && data.cohortYear == null);
+    }
+
+    function hasValidSelfCreateUserFields(data) {
+      return data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'lastLoginAt',
+          'createdAt',
+          'xp',
+          'icon',
+          'hasAgreedToTerms',
+          'termsVersion',
+          'privacyPolicyVersion',
+          'legalAgreedAt',
+          'isAdmin'
+        ])
+        || (data.keys().hasOnly([
               'uid',
               'email',
               'displayName',
@@ -53,7 +80,32 @@ service cloud.firestore {
               'privacyPolicyVersion',
               'legalAgreedAt',
               'isAdmin',
+              'roleCategory',
+              'entryYearCode',
+              'cohortYear'
             ])
+            && data.keys().hasAll([
+              'roleCategory',
+              'entryYearCode',
+              'cohortYear'
+            ])
+            && isValidEmailDerivedAcademicFields(data));
+    }
+
+    // ------------------------------------------
+    // 1. Users コレクション
+    // ------------------------------------------
+    match /users/{userId} {
+      // 本人または管理者のみ読み取り可能
+      allow read: if (isOwner(userId) && isAppUser()) || isAdmin();
+
+      // プロフィールの作成（新規登録時）。実績や成績を初期データへ混入させない。
+      // ゼロダウンタイム互換のため、旧フィールドセットまたはトークンメール由来の属性3点セットのみ許可し、
+      // 部分指定や roleCategoryOverridden の自己申告は拒否する。
+      allow create: if isAdmin()
+        || (isOwner(userId)
+            && isAppUser()
+            && hasValidSelfCreateUserFields(request.resource.data)
             && request.resource.data.uid == userId
             && request.resource.data.xp == 0
             && request.resource.data.icon == '📐'
@@ -65,14 +117,43 @@ service cloud.firestore {
       allow update: if isAdmin()
         || (isOwner(userId)
             && isAppUser()
-            && request.resource.data.diff(resource.data).affectedKeys()
-                 .hasOnly([
-                   'hasAgreedToTerms',
-                   'termsVersion',
-                   'privacyPolicyVersion',
-                   'legalAgreedAt',
-                   'lastLoginAt',
-                 ]));
+            && (
+              request.resource.data.diff(resource.data).affectedKeys()
+                .hasOnly([
+                  'hasAgreedToTerms',
+                  'termsVersion',
+                  'privacyPolicyVersion',
+                  'legalAgreedAt',
+                  'lastLoginAt'
+                ])
+              || (
+                request.resource.data.diff(resource.data).affectedKeys()
+                  .hasOnly([
+                    'hasAgreedToTerms',
+                    'termsVersion',
+                    'privacyPolicyVersion',
+                    'legalAgreedAt',
+                    'lastLoginAt',
+                    'roleCategory',
+                    'entryYearCode',
+                    'cohortYear'
+                  ])
+                && resource.data.get('roleCategory', null) == null
+                && resource.data.get('roleCategoryOverridden', false) != true
+                && request.resource.data.diff(resource.data).affectedKeys()
+                     .hasAll([
+                       'roleCategory',
+                       'entryYearCode',
+                       'cohortYear'
+                     ])
+                && request.resource.data.keys().hasAll([
+                  'roleCategory',
+                  'entryYearCode',
+                  'cohortYear'
+                ])
+                && isValidEmailDerivedAcademicFields(request.resource.data)
+              )
+            ));
       
       // サブコレクション（attempts, wrong_answers）
       match /attempts/{attemptId} {
@@ -251,7 +332,10 @@ service cloud.firestore {
     match /config/{configId} {
       // メンテナンスモードなどのシステム設定
       // 全ユーザーが読み取り可能（非ログインユーザーもメンテナンス画面を見るため）
-      allow read: if configId == 'maintenance' || configId == 'maintenance_kanji' || configId == 'unit_catalog';
+      allow read: if configId == 'maintenance'
+        || configId == 'maintenance_kanji'
+        || configId == 'unit_catalog'
+        || (configId == 'academic' && isAppUser());
       // 管理者のみ書き込み可能
       allow write: if isAdmin();
     }

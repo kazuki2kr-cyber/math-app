@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { httpsCallable } from 'firebase/functions';
 import { BarChart2, BookOpen, RefreshCw, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -37,6 +37,7 @@ interface AnalyticsTabProps {
   units: any[];
   scores: any[];
   globalStats: any;
+  selectedGrade?: number;
   selectedUnitForStats: string;
   setSelectedUnitForStats: (unitId: string) => void;
   onResetAllData: () => Promise<void>;
@@ -60,6 +61,7 @@ function formatGeneratedAt(value: unknown): string | null {
 }
 
 export default function AnalyticsTab({
+  selectedGrade = 1,
   selectedUnitForStats,
   setSelectedUnitForStats,
   onResetAllData,
@@ -78,6 +80,7 @@ export default function AnalyticsTab({
   const [unitRankings, setUnitRankings] = useState<UnitRankingsDoc | null>(null);
   const [aggregationRunning, setAggregationRunning] = useState(false);
   const [opsMessage, setOpsMessage] = useState<string | null>(null);
+  const loadedGradeRef = useRef<number>(selectedGrade);
 
   const hasServingData = !!servingOverview || unitSummaries.length > 0;
   const isScopedFilterActive = subjectFilter !== 'all' || categoryFilter !== 'all';
@@ -153,17 +156,18 @@ export default function AnalyticsTab({
     setDataRequested(true);
     try {
       const [overview, summaries] = await Promise.all([
-        fetchAnalyticsOverview(),
-        fetchUnitSummaries(),
+        fetchAnalyticsOverview(selectedGrade),
+        fetchUnitSummaries(selectedGrade),
       ]);
 
       setServingOverview(overview);
       setScopedOverview(null);
       setUnitSummaries(summaries);
 
-      if (!selectedUnitForStats && summaries.length > 0) {
-        setSelectedUnitForStats(summaries[0].unitId);
+      if (!selectedUnitForStats || !summaries.some((unit) => unit.unitId === selectedUnitForStats)) {
+        setSelectedUnitForStats(summaries[0]?.unitId || '');
       }
+      loadedGradeRef.current = selectedGrade;
     } finally {
       setLoadingData(false);
     }
@@ -234,6 +238,13 @@ export default function AnalyticsTab({
   }, [autoLoad, dataRequested]);
 
   useEffect(() => {
+    if (dataRequested && loadedGradeRef.current !== selectedGrade) {
+      loadedGradeRef.current = selectedGrade;
+      void handleLoadData();
+    }
+  }, [dataRequested, selectedGrade]);
+
+  useEffect(() => {
     if (!dataRequested || !selectedUnitForStats || !hasServingData) return;
 
     let cancelled = false;
@@ -241,10 +252,10 @@ export default function AnalyticsTab({
     const loadUnitDocs = async () => {
       try {
         const [analysisDoc, correlationsDoc] = await Promise.all([
-          fetchQuestionAnalysis(selectedUnitForStats),
-          fetchQuestionCorrelations(selectedUnitForStats),
+          fetchQuestionAnalysis(selectedUnitForStats, selectedGrade),
+          fetchQuestionCorrelations(selectedUnitForStats, selectedGrade),
         ]);
-        const rankingsDoc = await fetchUnitRankings(selectedUnitForStats);
+        const rankingsDoc = await fetchUnitRankings(selectedUnitForStats, selectedGrade);
 
         if (!cancelled) {
           setQuestionAnalysis(analysisDoc);
@@ -266,7 +277,7 @@ export default function AnalyticsTab({
     return () => {
       cancelled = true;
     };
-  }, [dataRequested, hasServingData, selectedUnitForStats]);
+  }, [dataRequested, hasServingData, selectedGrade, selectedUnitForStats]);
 
   useEffect(() => {
     if (!dataRequested || !hasServingData) return;
@@ -277,7 +288,7 @@ export default function AnalyticsTab({
       setScopedOverview(null);
 
       if (categoryFilter !== 'all') {
-        const overview = await fetchAnalyticsOverviewByCategory(categoryFilter);
+        const overview = await fetchAnalyticsOverviewByCategory(categoryFilter, selectedGrade);
         if (!cancelled) setScopedOverview(overview);
         return;
       }
@@ -289,7 +300,7 @@ export default function AnalyticsTab({
         // Separate legacy and current serving documents cannot be summed safely:
         // their unique-user counts and rankings may overlap.
         const overview = sourceSubjects.length === 1
-          ? await fetchAnalyticsOverviewBySubject(sourceSubjects[0])
+          ? await fetchAnalyticsOverviewBySubject(sourceSubjects[0], selectedGrade)
           : null;
         if (!cancelled) setScopedOverview(overview);
         return;
@@ -303,7 +314,7 @@ export default function AnalyticsTab({
     return () => {
       cancelled = true;
     };
-  }, [categoryFilter, dataRequested, hasServingData, subjectFilter, unitSummaries]);
+  }, [categoryFilter, dataRequested, hasServingData, selectedGrade, subjectFilter, unitSummaries]);
 
   if (!hasServingData && !dataRequested) {
     return (
@@ -514,7 +525,7 @@ export default function AnalyticsTab({
         </div>
       )}
 
-      {activeSubTab === 'report' && <PublicAnalyticsReportPanel />}
+      {activeSubTab === 'report' && <PublicAnalyticsReportPanel grade={selectedGrade} />}
     </div>
   );
 }

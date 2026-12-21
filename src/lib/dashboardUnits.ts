@@ -1,8 +1,10 @@
 import { normalizeMathSubject } from './mathSubjects';
+import { normalizeUnitGrade } from './academicGrade';
 
 export interface DashboardUnit {
   subject?: string;
   mode?: string;
+  grade?: number;
   drillType?: 'multiple_choice' | 'written';
   eventStatus?: string;
   eventStartsAt?: unknown;
@@ -50,10 +52,12 @@ function isVisibleUnit(unit: DashboardUnit) {
   return true;
 }
 
-export function getMathDashboardUnits<T extends DashboardUnit>(units: T[]): T[] {
+export function getMathDashboardUnits<T extends DashboardUnit>(units: T[], targetGrade?: number): T[] {
+  const normalizedTarget = targetGrade !== undefined ? normalizeUnitGrade(targetGrade) : undefined;
   return units.filter(unit => (
     normalizeMathSubject(unit.subject) !== null
     && !isBattleUnit(unit)
     && isVisibleUnit(unit)
+    && (normalizedTarget === undefined || normalizeUnitGrade(unit.grade) === normalizedTarget)
   ));
 }

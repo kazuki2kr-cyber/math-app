@@ -7,6 +7,8 @@ import { writeBatch, doc, collection, getDocs, getDoc, setDoc, query, orderBy, l
 import { FileText, Database, Users, Settings, Swords } from 'lucide-react';
 import Papa from 'papaparse';
 import { Button } from '@/components/ui/button';
+import { getImportedKanjiUnitId } from '@/lib/mathSubjects';
+import { formatGradeLabel, JUNIOR_HIGH_GRADES } from '@/lib/academicGrade';
 
 import KanjiImportTab from './components/KanjiImportTab';
 import KanjiUnitsTab from './components/KanjiUnitsTab';
@@ -20,6 +22,8 @@ export default function KanjiAdminPage() {
   const [message, setMessage] = useState('');
   
   const [activeTab, setActiveTab] = useState<'import' | 'units' | 'users' | 'battles' | 'settings'>('units');
+  const [selectedGrade, setSelectedGrade] = useState<number>(1);
+  const [importGrade, setImportGrade] = useState<number>(1);
   const [units, setUnits] = useState<any[]>([]);
   const [users, setUsers] = useState<any[]>([]);
   const [battles, setBattles] = useState<any[]>([]);
@@ -151,14 +155,16 @@ export default function KanjiAdminPage() {
           });
 
           const batch = writeBatch(db);
-          for (const [unitId, qs] of Object.entries(grouped)) {
+          for (const [csvUnitId, qs] of Object.entries(grouped)) {
             const first = qs[0];
-            const title = first.title || `${unitId}`;
+            const unitId = getImportedKanjiUnitId(csvUnitId, importGrade);
+            const title = first.title || `${csvUnitId}`;
             const unitRef = doc(db, 'units', unitId);
             batch.set(unitRef, {
               id: unitId,
               title,
               subject: 'kanji',
+              grade: importGrade,
               totalQuestions: qs.length,
               createdAt: new Date().toISOString()
             });
@@ -216,10 +222,32 @@ export default function KanjiAdminPage() {
   return (
     <div className="min-h-screen bg-[#FDF6E3] p-4 sm:p-8 font-serif">
       <div className="max-w-6xl mx-auto space-y-6">
-        <h1 className="text-3xl font-bold flex items-center text-orange-950">
-          <Database className="w-8 h-8 mr-3 text-orange-600" />
-          漢字ドリル専用ダッシュボード
-        </h1>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <h1 className="text-3xl font-bold flex items-center text-orange-950">
+            <Database className="w-8 h-8 mr-3 text-orange-600" />
+            漢字ドリル専用ダッシュボード
+          </h1>
+          <div className="flex items-center gap-2 rounded-xl border border-orange-200 bg-white px-3 py-2 font-sans">
+            <span className="text-xs font-bold text-orange-900">対象学年:</span>
+            {JUNIOR_HIGH_GRADES.map((g) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => {
+                  setSelectedGrade(g);
+                  setImportGrade(g);
+                }}
+                className={`rounded-md px-2.5 py-1 text-xs font-bold transition-colors ${
+                  selectedGrade === g
+                    ? 'bg-orange-900 text-white'
+                    : 'bg-orange-50 text-orange-900 hover:bg-orange-100'
+                }`}
+              >
+                {formatGradeLabel(g)}
+              </button>
+            ))}
+          </div>
+        </div>
         {message && (
           <div className={`p-4 rounded-xl shadow-sm text-sm font-bold ${message.startsWith('❌') || message.startsWith('エラー') ? 'bg-red-50 text-red-600 border border-red-100' : 'bg-green-50 text-green-700 border border-green-100'}`}>
             {message}
@@ -247,6 +275,8 @@ export default function KanjiAdminPage() {
         {activeTab === 'import' && (
           <KanjiImportTab 
             loading={loading}
+            importGrade={importGrade}
+            setImportGrade={setImportGrade}
             onFileUpload={handleFileUpload}
             onDownloadTemplate={handleDownloadTemplate}
           />
@@ -255,6 +285,7 @@ export default function KanjiAdminPage() {
           <KanjiUnitsTab 
             units={units}
             loading={loading}
+            selectedGrade={selectedGrade}
             refreshUnits={fetchUnits}
             setMessage={setMessage}
           />
@@ -263,6 +294,7 @@ export default function KanjiAdminPage() {
           <KanjiUsersTab 
             users={users}
             loading={loading}
+            selectedGrade={selectedGrade}
             refreshUsers={fetchUsers}
             setMessage={setMessage}
           />
@@ -271,6 +303,7 @@ export default function KanjiAdminPage() {
           <KanjiBattleHistoryTab
             battles={battles}
             loading={loading}
+            selectedGrade={selectedGrade}
             onRefresh={fetchBattles}
           />
         )}

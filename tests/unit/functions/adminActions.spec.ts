@@ -1,7 +1,9 @@
 import {
+  buildAdminAcademicProfileOverride,
   calculateMathLevelData,
   chunkArray,
   syncOverallLeaderboardEntry,
+  validateAcademicRolloverRequest,
 } from '../../../functions/src/adminActions';
 
 describe('adminActions pure helpers', () => {
@@ -68,5 +70,45 @@ describe('adminActions pure helpers', () => {
     expect(chunks[0]).toHaveLength(400);
     expect(chunks[1]).toHaveLength(400);
     expect(chunks[2]).toHaveLength(250);
+  });
+
+  test('buildAdminAcademicProfileOverride handles auto, student, teacher, and invalid inputs', () => {
+    expect(buildAdminAcademicProfileOverride('g260123@shibaurafzk.com', 'auto')).toEqual({
+      roleCategory: 'student',
+      entryYearCode: 26,
+      cohortYear: 2026,
+      roleCategoryOverridden: false,
+    });
+    expect(buildAdminAcademicProfileOverride('teacher@shibaurafzk.com', 'auto')).toEqual({
+      roleCategory: 'teacher',
+      entryYearCode: null,
+      cohortYear: null,
+      roleCategoryOverridden: false,
+    });
+    expect(buildAdminAcademicProfileOverride('special@shibaurafzk.com', 'student', 27)).toEqual({
+      roleCategory: 'student',
+      entryYearCode: 27,
+      cohortYear: 2027,
+      roleCategoryOverridden: true,
+    });
+    expect(buildAdminAcademicProfileOverride('g260123@shibaurafzk.com', 'teacher')).toEqual({
+      roleCategory: 'teacher',
+      entryYearCode: null,
+      cohortYear: null,
+      roleCategoryOverridden: true,
+    });
+    expect(() => buildAdminAcademicProfileOverride('a@shibaurafzk.com', 'student', 120)).toThrow();
+    expect(() => buildAdminAcademicProfileOverride('a@shibaurafzk.com', 'invalid')).toThrow();
+  });
+
+  test('validateAcademicRolloverRequest validates target year and confirmation phrase', () => {
+    expect(validateAcademicRolloverRequest(2026, { targetAcademicYear: 2027, confirmPhrase: 'ROLLOVER-2027' })).toEqual({
+      targetAcademicYear: 2027,
+    });
+    expect(validateAcademicRolloverRequest(2026, { confirmPhrase: 'ROLLOVER-2027' })).toEqual({
+      targetAcademicYear: 2027,
+    });
+    expect(() => validateAcademicRolloverRequest(2026, { targetAcademicYear: 2026, confirmPhrase: 'ROLLOVER-2026' })).toThrow();
+    expect(() => validateAcademicRolloverRequest(2026, { targetAcademicYear: 2027, confirmPhrase: 'WRONG' })).toThrow();
   });
 });

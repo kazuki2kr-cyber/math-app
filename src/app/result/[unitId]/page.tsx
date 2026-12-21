@@ -64,6 +64,7 @@ interface XpDetails {
   multiplier: number;
   multiplierBonus: number;
   finalXp: number;
+  isReviewGrade?: boolean;
 }
 
 interface WrittenGrading {
@@ -285,6 +286,7 @@ export default function ResultPage() {
         attemptLimit?: number | null;
         modelAnswer?: string;
         iconReward?: IconRewardResult | null;
+        isReviewGrade?: boolean;
       };
 
       if (data.success) {
@@ -295,6 +297,7 @@ export default function ResultPage() {
           multiplier: data.score / 100,
           multiplierBonus: 0,
           finalXp: data.xpGain,
+          isReviewGrade: Boolean(data.isReviewGrade),
         } : null));
         setCorrectQuestions(data.correctQuestions || []);
         setWrongQuestions(data.wrongQuestions || []);
@@ -469,7 +472,11 @@ export default function ResultPage() {
               <p className="text-lg font-mono text-gray-600 bg-black/5 px-6 py-2 rounded-full">
                 Time: {Math.floor(storedData.time / 60)}m {storedData.time % 60}s
               </p>
-              {xpDetails && xpDetails.finalXp > 0 && (
+              {xpDetails && xpDetails.isReviewGrade ? (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs font-bold text-amber-900">
+                  前学年の復習モードのため、経験値・現在の学年のランキング得点には加算されません。
+                </div>
+              ) : xpDetails && xpDetails.finalXp > 0 && (
                 <div className="text-left bg-blue-50/80 border border-blue-100/50 px-5 py-2.5 rounded-2xl shadow-sm">
                   <p className="font-extrabold text-blue-700 text-lg flex items-center mb-0.5">
                     <ArrowUpCircle className="w-5 h-5 mr-1.5" strokeWidth={2.5} /> +{xpDetails.finalXp} XP 獲得
@@ -506,7 +513,9 @@ export default function ResultPage() {
             <CardHeader className="px-8 pt-8">
               <CardTitle className="text-2xl font-bold text-gray-900">記述式フィードバック</CardTitle>
               <CardDescription>
-                このスコアは総合ランキング用の合計スコアには含まれません。XPのみ得点に応じて反映されます。
+                {xpDetails?.isReviewGrade
+                  ? '前学年の復習モードのため、経験値・現在の学年のランキング得点には加算されません。'
+                  : 'このスコアは総合ランキング用の合計スコアには含まれません。XPのみ得点に応じて反映されます。'}
                 {writtenAttemptOrdinal !== null && (
                   <span className="ml-2 font-bold text-primary">
                     第{writtenAttemptOrdinal}回{writtenAttemptLimit !== null ? ` / 全${writtenAttemptLimit}回` : ''}

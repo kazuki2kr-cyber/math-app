@@ -16,6 +16,41 @@ const adminPassword = process.env.TEST_USER_PASSWORD;
 const isApply = process.argv.includes('--apply');
 const limitArg = readArg('--limit');
 const leaderboardLimit = Math.max(1, Math.min(100, Number(limitArg || 40) || 40));
+const STUDENT_EMAIL_REGEX = /^g(\d{2})[^@]*@shibaurafzk\.com$/i;
+const DEFAULT_ACADEMIC_YEAR = 2026;
+const targetGrade = parseGradeArg();
+
+function parseGradeArg() {
+  const inline = process.argv.find((arg) => arg.startsWith('--grade='));
+  const raw = inline ? inline.slice('--grade='.length) : readArg('--grade');
+  if (!raw) return 1;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 6) {
+    throw new Error(`Invalid --grade value: ${raw} (expected integer 1..6)`);
+  }
+  return parsed;
+}
+
+function resolveUserAcademic(data = {}) {
+  if (data.roleCategoryOverridden === true) {
+    return {
+      roleCategory: data.roleCategory === 'teacher' ? 'teacher' : 'student',
+      cohortYear: Number.isInteger(Number(data.cohortYear)) ? Number(data.cohortYear) : null,
+    };
+  }
+  if (data.roleCategory === 'teacher') {
+    return { roleCategory: 'teacher', cohortYear: null };
+  }
+  if (data.roleCategory === 'student' && Number.isInteger(Number(data.cohortYear))) {
+    return { roleCategory: 'student', cohortYear: Number(data.cohortYear) };
+  }
+  const email = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+  const match = STUDENT_EMAIL_REGEX.exec(email);
+  if (match) {
+    return { roleCategory: 'student', cohortYear: 2000 + Number(match[1]) };
+  }
+  return { roleCategory: 'teacher', cohortYear: null };
+}
 
 function readArg(name) {
   const index = process.argv.indexOf(name);
@@ -159,6 +194,18 @@ async function getFirebaseCliAccessToken() {
   return tokenData.access_token;
 }
 
+async function getOptionalDocument(token, documentPath) {
+  const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/${documentPath}`;
+  const response = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    throw new Error(`Firestore getDocument(${documentPath}) failed: ${await response.text()}`);
+  }
+  return parseDocument(await response.json());
+}
+
 async function listDocuments(token, collectionId) {
   const documents = [];
   let pageToken = null;
@@ -226,11 +273,23 @@ function buildBattleRanking(userDoc) {
 }
 
 async function main() {
-  console.log(`--- kanjiBattle leaderboard backfill (${isApply ? 'APPLY' : 'DRY-RUN'}) ---`);
+  const leaderboardDocId = `kanjiBattle_g${targetGrade}`;
+  console.log(`--- ${leaderboardDocId} leaderboard backfill (${isApply ? 'APPLY' : 'DRY-RUN'}) ---`);
   const token = await signInWithPassword();
-  const userDocs = await listDocuments(token, 'users');
+  const [academicDoc, userDocs] = await Promise.all([
+    getOptionalDocument(token, 'config/academic'),
+    listDocuments(token, 'users'),
+  ]);
+  const academicYear = Number.isInteger(Number(academicDoc?.data?.currentAcademicYear))
+    ? Number(academicDoc.data.currentAcademicYear)
+    : DEFAULT_ACADEMIC_YEAR;
 
   const allPlayers = userDocs
+    .filter((userDoc) => {
+      const academic = resolveUserAcademic(userDoc.data || {});
+      if (academic.roleCategory === 'teacher' || academic.cohortYear === null) return false;
+      return academicYear - academic.cohortYear + 1 === targetGrade;
+    })
     .map(buildBattleRanking)
     .filter(Boolean)
     .sort((a, b) => {
@@ -240,20 +299,21 @@ async function main() {
     });
 
   const rankings = allPlayers.slice(0, leaderboardLimit);
+  console.log(`academicYear: ${academicYear}, grade: ${targetGrade}`);
   console.log(`ranking candidates: ${allPlayers.length}`);
-  console.log(`leaderboards/kanjiBattle entries: ${rankings.length}`);
+  console.log(`leaderboards/${leaderboardDocId} entries: ${rankings.length}`);
   rankings.slice(0, 10).forEach((entry, index) => {
     console.log(`${index + 1}. ${entry.name} (${entry.uid}) xp=${entry.xp} wins=${entry.wins} battles=${entry.totalBattles}`);
   });
 
   if (!isApply) {
-    console.log('Dry-run only. Re-run with --apply to update leaderboards/kanjiBattle.');
+    console.log(`Dry-run only. Re-run with --apply to update leaderboards/${leaderboardDocId}.`);
     return;
   }
 
   await patchDocument(
     token,
-    `projects/${projectId}/databases/(default)/documents/leaderboards/kanjiBattle`,
+    `projects/${projectId}/databases/(default)/documents/leaderboards/${leaderboardDocId}`,
     {
       rankings,
       totalParticipants: allPlayers.length,
@@ -262,7 +322,7 @@ async function main() {
     }
   );
 
-  console.log(`Updated leaderboards/kanjiBattle with ${rankings.length} entries.`);
+  console.log(`Updated leaderboards/${leaderboardDocId} with ${rankings.length} entries.`);
 }
 
 main().catch((error) => {

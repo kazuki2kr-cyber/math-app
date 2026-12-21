@@ -20,7 +20,14 @@ import { useAuth } from '@/contexts/AuthContext';
 import { db, getRealtimeDb } from '@/lib/firebase';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
-import { getKanjiSeasonBadges, KANJI_SEASONS, KanjiSeasonArchive } from '@/lib/kanjiSeasons';
+import { getKanjiSeasonArchiveDocId, getKanjiSeasonBadges, KANJI_SEASONS, KanjiSeasonArchive } from '@/lib/kanjiSeasons';
+import {
+  formatGradeLabel,
+  JUNIOR_HIGH_GRADES,
+  kanjiBattleLeaderboardDocId,
+  normalizeUnitGrade,
+  TEACHER_PREVIEW_GRADE_STORAGE_KEY,
+} from '@/lib/academicGrade';
 import styles from './battle-home.module.css';
 
 
@@ -30,6 +37,7 @@ interface BattleUnit {
   category?: string;
   subject?: string;
   baseSubject?: string;
+  grade?: number;
   totalQuestions?: number;
   questions?: unknown[];
 }
@@ -50,7 +58,9 @@ interface BattleRankingEntry {
 }
 
 export default function KanjiBattlePage() {
-  const { user } = useAuth();
+  const { user, studentGrade, isTeacher } = useAuth();
+  const [teacherPreviewGrade, setTeacherPreviewGrade] = useState<number>(1);
+  const effectiveGrade = isTeacher ? teacherPreviewGrade : normalizeUnitGrade(studentGrade ?? 1, 1);
   const router = useRouter();
   const [battleProfile, setBattleProfile] = useState<BattleProfile>({ wins: 0, xp: 0 });
   const [userData, setUserData] = useState<Record<string, unknown> | null>(null);
@@ -75,6 +85,24 @@ export default function KanjiBattlePage() {
   const modeContentRef = useRef<HTMLDivElement>(null);
   const createRequestRef = useRef<{ unitId: string; requestId: string } | null>(null);
   const { nowMs, synchronized } = useBattleClock();
+
+  useEffect(() => {
+    if (!isTeacher || typeof window === 'undefined') return;
+    const saved = Number(sessionStorage.getItem(TEACHER_PREVIEW_GRADE_STORAGE_KEY));
+    if (Number.isInteger(saved) && saved >= 1 && saved <= 6) {
+      setTeacherPreviewGrade(saved);
+    }
+  }, [isTeacher]);
+
+  const handleTeacherPreviewGradeChange = (nextGrade: number) => {
+    setTeacherPreviewGrade(nextGrade);
+    setShowRanking(false);
+    setBattleRanking([]);
+    createRequestRef.current = null;
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(TEACHER_PREVIEW_GRADE_STORAGE_KEY, String(nextGrade));
+    }
+  };
 
   useEffect(() => {
     if (!mode) return;
@@ -105,7 +133,10 @@ export default function KanjiBattlePage() {
         const unitsSnap = await getDocs(collection(db, 'units'));
         const battleUnits = unitsSnap.docs
           .map(docSnap => ({ id: docSnap.id, ...docSnap.data() } as BattleUnit))
-          .filter(unit => unit.subject === 'kanji' || unit.subject === '漢字' || unit.baseSubject === 'kanji' || unit.baseSubject === '漢字')
+          .filter(unit => (
+            (unit.subject === 'kanji' || unit.subject === '漢字' || unit.baseSubject === 'kanji' || unit.baseSubject === '漢字')
+            && normalizeUnitGrade(unit.grade, 1) === effectiveGrade
+          ))
           .sort((a, b) => {
             const subjectCompare = (a.baseSubject || a.subject || '').localeCompare(b.baseSubject || b.subject || '', 'ja');
             if (subjectCompare !== 0) return subjectCompare;
@@ -142,7 +173,7 @@ export default function KanjiBattlePage() {
     }
 
     fetchBattleUnits();
-  }, []);
+  }, [effectiveGrade]);
 
   useEffect(() => {
     if (!user) return;
@@ -168,7 +199,7 @@ export default function KanjiBattlePage() {
   useEffect(() => {
     async function fetchSeasonArchive() {
       try {
-        const snapshots = await Promise.all(KANJI_SEASONS.map((season) => getDoc(doc(db, 'leaderboards', season.archiveDocumentId))));
+        const snapshots = await Promise.all(KANJI_SEASONS.map((season) => getDoc(doc(db, 'leaderboards', getKanjiSeasonArchiveDocId(season, effectiveGrade)))));
         const archives = snapshots
           .map((snapshot, index) => snapshot.exists() ? {
             ...snapshot.data(),
@@ -184,7 +215,7 @@ export default function KanjiBattlePage() {
       }
     }
     fetchSeasonArchive();
-  }, []);
+  }, [effectiveGrade]);
 
   const selectedArchive = seasonArchives.find((archive) => archive.seasonId === selectedArchiveId) || seasonArchives[0];
 
@@ -229,7 +260,10 @@ export default function KanjiBattlePage() {
       createRequestRef.current = { unitId: unit.id, requestId: crypto.randomUUID() };
     }
     try {
-      const result = await kanjiBattleCall<{ roomId: string }>('createKanjiBattleRoom', createRequestRef.current);
+      const result = await kanjiBattleCall<{ roomId: string }>('createKanjiBattleRoom', {
+        ...createRequestRef.current,
+        grade: effectiveGrade,
+      });
       sessionStorage.setItem('kanji-battle-current-room', result.roomId);
       router.push('/yamato/battle/room/' + result.roomId);
     } catch (err) { setError(kanjiBattleError(err)); }
@@ -252,7 +286,7 @@ export default function KanjiBattlePage() {
   const loadBattleRanking = async () => {
     setRankingLoading(true);
     try {
-      const lbDoc = await getDoc(doc(db, 'leaderboards', 'kanjiBattle'));
+      const lbDoc = await getDoc(doc(db, 'leaderboards', kanjiBattleLeaderboardDocId(effectiveGrade)));
       if (lbDoc.exists() && Array.isArray(lbDoc.data().rankings)) {
         setBattleRanking(lbDoc.data().rankings.slice(0, 10));
       } else {
@@ -399,6 +433,31 @@ export default function KanjiBattlePage() {
           </Button>
         </header>
 
+        {isTeacher && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-purple-400/40 bg-purple-950/60 px-4 py-3 text-sm text-purple-100">
+            <span className="font-bold">教員プレビューモード（対戦ランキングには集計されません）</span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold">対象学年:</span>
+              {JUNIOR_HIGH_GRADES.map((g) => (
+                <Button
+                  key={g}
+                  type="button"
+                  size="sm"
+                  variant={teacherPreviewGrade === g ? 'default' : 'outline'}
+                  onClick={() => handleTeacherPreviewGradeChange(g)}
+                  className={
+                    teacherPreviewGrade === g
+                      ? 'bg-purple-600 hover:bg-purple-700 text-white font-bold'
+                      : 'border-purple-300/40 bg-transparent text-purple-100 font-bold'
+                  }
+                >
+                  {formatGradeLabel(g)}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <section className={styles.arena} aria-labelledby="arena-title">
           <Image src="/images/kanji-battle/arena.webp" alt="" fill priority sizes="(max-width: 1280px) 100vw, 1280px" className={styles.arenaImage} />
           <div className={styles.arenaShade} />
@@ -509,18 +568,23 @@ export default function KanjiBattlePage() {
             <section aria-label="参加できるルーム" className="space-y-3">
               <div className="flex justify-between items-center"><h2 className="text-lg font-bold">参加できるルーム</h2>
                 <Button variant="outline" onClick={() => setListingRefresh(v => v + 1)}>再読み込み</Button></div>
-              {listingLoading || !synchronized ? <p role="status">ルームを読み込んでいます…</p> : (
+              {listingLoading || !synchronized ? <p role="status">ルームを読み込んでいます…</p> : (() => {
+                const visibleListings = listings
+                  .filter(r => r.expiresAt > nowMs)
+                  .filter(r => isTeacher || normalizeUnitGrade(r.grade, 1) === effectiveGrade);
+                return (
                 <>
-                  {listings.filter(r => r.expiresAt > nowMs).length === 0 && <p>参加できるルームはありません。「ルームを作る」から募集できます。</p>}
-                  {listings.filter(r => r.expiresAt > nowMs).map(r => (
-                    <Card key={r.roomId}><CardHeader><CardTitle>{r.hostName} さんのルーム</CardTitle></CardHeader>
+                  {visibleListings.length === 0 && <p>参加できるルームはありません。「ルームを作る」から募集できます。</p>}
+                  {visibleListings.map(r => (
+                    <Card key={r.roomId}><CardHeader><CardTitle className="flex items-center justify-between gap-2"><span>{r.hostName} さんのルーム</span><span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-bold text-amber-900">{formatGradeLabel(normalizeUnitGrade(r.grade, 1))}</span></CardTitle></CardHeader>
                       <CardContent><p>{r.unitTitle}</p><p className="mt-2 font-bold">{r.participantCount}/{r.maxPlayers}人</p></CardContent>
                       <CardFooter><Button disabled={joiningRoom} onClick={() => joinRoom(r.roomId)}>{joiningRoom ? '参加中…' : 'このルームに参加'}</Button></CardFooter>
                     </Card>
                   ))}
                   {listings.length >= listingLimit && <Button variant="outline" onClick={() => setListingLimit(v => v + 30)}>さらに表示</Button>}
                 </>
-              )}
+                );
+              })()}
             </section>
           )}
 

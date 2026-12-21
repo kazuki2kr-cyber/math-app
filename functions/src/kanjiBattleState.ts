@@ -28,6 +28,7 @@ export interface KanjiRoom {
   hostUid: string;
   unitId: string;
   unitTitle: string;
+  grade?: number;
   poolVersion?: string;
   poolSlots?: number[];
   status: 'waiting' | 'active' | 'completed' | 'cancelled';

@@ -1,6 +1,13 @@
 ﻿import * as functions from "firebase-functions/v1";
 import * as admin from "firebase-admin";
 import { BigQuery } from "@google-cloud/bigquery";
+import {
+  analyticsServingDocId,
+  DEFAULT_ACADEMIC_YEAR,
+  normalizeAcademicYear,
+  normalizeUnitGrade,
+  resolveEffectiveAcademicProfile,
+} from "./academicGrade";
 
 if (!admin.apps.length) {
   admin.initializeApp();
@@ -22,6 +29,7 @@ type UnitMetadata = {
   unitTitle: string;
   subject: string;
   category: string;
+  grade: number;
   questions: Array<{
     questionId: string;
     questionOrder: number;
@@ -52,6 +60,8 @@ type AttemptSubmittedAnalyticsEvent = {
   correctCount: number;
   answeredCount: number;
   source: string;
+  grade: number;
+  academicYear: number;
   questionResults: AttemptBackfillQuestionResult[];
 };
 
@@ -61,10 +71,10 @@ const DEFAULT_CONFIG: AnalyticsConfig = {
   location: "asia-northeast1",
   sourceTablePrefix: "analytics_events",
   timezone: "Asia/Tokyo",
-  servingRoot: "analytics_serving/current",
+  servingRoot: `analytics_serving/${analyticsServingDocId(1)}`,
 };
 
-const PUBLIC_REPORT_ROOT = "public_analytics_serving/current";
+const PUBLIC_REPORT_ROOT_BASE = "public_analytics_serving";
 const PUBLIC_REPORT_THRESHOLDS = {
   unitMinUsers: 5,
   questionMinAttempts: 10,
@@ -139,6 +149,8 @@ function buildAttemptSubmittedEventFromAttempt(params: {
   score: number;
   timeSec: number;
   xpGain: number;
+  grade?: number;
+  academicYear?: number;
   questionResults: AttemptBackfillQuestionResult[];
 }): AttemptSubmittedAnalyticsEvent {
   return {
@@ -158,6 +170,8 @@ function buildAttemptSubmittedEventFromAttempt(params: {
     correctCount: params.questionResults.filter((question) => question.isCorrect).length,
     answeredCount: params.questionResults.length,
     source: "attempts_backfill",
+    grade: normalizeUnitGrade(params.grade, 1),
+    academicYear: normalizeAcademicYear(params.academicYear, DEFAULT_ACADEMIC_YEAR),
     questionResults: params.questionResults,
   };
 }
@@ -186,10 +200,10 @@ function safeServingDocId(value: string): string {
   return encoded.replace(/\./g, "%2E").slice(0, 200) || "unknown";
 }
 
-function buildFactAttemptsSql(config: AnalyticsConfig): string {
+function buildFactAttemptsSql(config: AnalyticsConfig, targetTable = "fact_attempts"): string {
   const rawLatestTable = tableRef(config, `${config.sourceTablePrefix}_raw_latest`);
   return `
-CREATE OR REPLACE TABLE ${tableRef(config, "fact_attempts")}
+CREATE OR REPLACE TABLE ${tableRef(config, targetTable)}
 PARTITION BY occurred_date
 CLUSTER BY unit_id, uid AS
 WITH raw_events AS (
@@ -202,7 +216,7 @@ last_reset AS (
   SELECT
     MAX(${occurredAtExpr("raw_json")}) AS reset_at
   FROM raw_events
-  WHERE JSON_VALUE(raw_json, '$.eventType') = 'ALL_DATA_RESET'
+  WHERE JSON_VALUE(raw_json, '$.eventType') IN ('ALL_DATA_RESET', 'ACADEMIC_YEAR_ROLLOVER')
 ),
 user_resets AS (
   SELECT
@@ -220,6 +234,9 @@ submitted AS (
     JSON_VALUE(raw_json, '$.unitTitle') AS unit_title,
     JSON_VALUE(raw_json, '$.subject') AS subject,
     JSON_VALUE(raw_json, '$.category') AS category,
+    COALESCE(SAFE_CAST(JSON_VALUE(raw_json, '$.grade') AS INT64), 1) AS grade,
+    COALESCE(SAFE_CAST(JSON_VALUE(raw_json, '$.academicYear') AS INT64), ${DEFAULT_ACADEMIC_YEAR}) AS academic_year,
+    IFNULL(SAFE_CAST(JSON_VALUE(raw_json, '$.isReviewGrade') AS BOOL), FALSE) AS is_review_grade,
     ${occurredAtExpr("raw_json")} AS occurred_at,
     DATE(${occurredAtExpr("raw_json")}, '${config.timezone}') AS occurred_date,
     SAFE_CAST(JSON_VALUE(raw_json, '$.score') AS INT64) AS score,
@@ -245,16 +262,18 @@ LEFT JOIN user_resets ur
   ON ur.uid = s.uid
 CROSS JOIN last_reset lr
 WHERE s.occurred_at IS NOT NULL
+  AND NOT s.is_review_grade
+  AND (ARRAY_LENGTH(@teacherUids) = 0 OR s.uid NOT IN UNNEST(@teacherUids))
   AND (lr.reset_at IS NULL OR s.occurred_at > lr.reset_at)
   AND (ur.reset_at IS NULL OR s.occurred_at > ur.reset_at)
   AND (d.deleted_at IS NULL OR d.deleted_at < s.occurred_at)
 `;
 }
 
-function buildFactAttemptQuestionResultsSql(config: AnalyticsConfig): string {
+function buildFactAttemptQuestionResultsSql(config: AnalyticsConfig, targetTable = "fact_attempt_question_results"): string {
   const rawLatestTable = tableRef(config, `${config.sourceTablePrefix}_raw_latest`);
   return `
-CREATE OR REPLACE TABLE ${tableRef(config, "fact_attempt_question_results")}
+CREATE OR REPLACE TABLE ${tableRef(config, targetTable)}
 PARTITION BY occurred_date
 CLUSTER BY unit_id, question_id, uid AS
 WITH raw_events AS (
@@ -267,7 +286,7 @@ last_reset AS (
   SELECT
     MAX(${occurredAtExpr("raw_json")}) AS reset_at
   FROM raw_events
-  WHERE JSON_VALUE(raw_json, '$.eventType') = 'ALL_DATA_RESET'
+  WHERE JSON_VALUE(raw_json, '$.eventType') IN ('ALL_DATA_RESET', 'ACADEMIC_YEAR_ROLLOVER')
 ),
 user_resets AS (
   SELECT
@@ -285,6 +304,9 @@ submitted AS (
     JSON_VALUE(raw_json, '$.unitTitle') AS unit_title,
     JSON_VALUE(raw_json, '$.subject') AS subject,
     JSON_VALUE(raw_json, '$.category') AS category,
+    COALESCE(SAFE_CAST(JSON_VALUE(raw_json, '$.grade') AS INT64), 1) AS grade,
+    COALESCE(SAFE_CAST(JSON_VALUE(raw_json, '$.academicYear') AS INT64), ${DEFAULT_ACADEMIC_YEAR}) AS academic_year,
+    IFNULL(SAFE_CAST(JSON_VALUE(raw_json, '$.isReviewGrade') AS BOOL), FALSE) AS is_review_grade,
     ${occurredAtExpr("raw_json")} AS occurred_at,
     DATE(${occurredAtExpr("raw_json")}, '${config.timezone}') AS occurred_date,
     SAFE_CAST(JSON_VALUE(raw_json, '$.score') AS INT64) AS score,
@@ -308,6 +330,8 @@ SELECT
   s.unit_title,
   s.subject,
   s.category,
+  s.grade,
+  s.academic_year,
   s.occurred_at,
   s.occurred_date,
   JSON_VALUE(question_result, '$.questionId') AS question_id,
@@ -324,6 +348,8 @@ LEFT JOIN user_resets ur
 CROSS JOIN last_reset lr
 CROSS JOIN UNNEST(s.question_results) AS question_result
 WHERE s.occurred_at IS NOT NULL
+  AND NOT s.is_review_grade
+  AND (ARRAY_LENGTH(@teacherUids) = 0 OR s.uid NOT IN UNNEST(@teacherUids))
   AND (lr.reset_at IS NULL OR s.occurred_at > lr.reset_at)
   AND (ur.reset_at IS NULL OR s.occurred_at > ur.reset_at)
   AND (d.deleted_at IS NULL OR d.deleted_at < s.occurred_at)
@@ -547,10 +573,58 @@ WHERE support_users >= 5
 `;
 }
 
-async function buildDerivedTables(bigquery: BigQuery, config: AnalyticsConfig) {
+async function buildAllFactTables(
+  bigquery: BigQuery,
+  config: AnalyticsConfig,
+  teacherUids: string[],
+) {
+  const params = { teacherUids };
+  await bigquery.query({
+    query: buildFactAttemptsSql(config, "fact_attempts_all"),
+    location: config.location,
+    useLegacySql: false,
+    params,
+    types: { teacherUids: ["STRING"] },
+  });
+  await bigquery.query({
+    query: buildFactAttemptQuestionResultsSql(config, "fact_attempt_question_results_all"),
+    location: config.location,
+    useLegacySql: false,
+    params,
+    types: { teacherUids: ["STRING"] },
+  });
+}
+
+async function buildDerivedTablesForGrade(
+  bigquery: BigQuery,
+  config: AnalyticsConfig,
+  grade: number,
+) {
+  await runQuery(
+    bigquery,
+    config,
+    `
+CREATE OR REPLACE TABLE ${tableRef(config, "fact_attempts")}
+PARTITION BY occurred_date
+CLUSTER BY unit_id, uid AS
+SELECT * FROM ${tableRef(config, "fact_attempts_all")}
+WHERE grade = @targetGrade
+`,
+    { targetGrade: grade },
+  );
+  await runQuery(
+    bigquery,
+    config,
+    `
+CREATE OR REPLACE TABLE ${tableRef(config, "fact_attempt_question_results")}
+PARTITION BY occurred_date
+CLUSTER BY unit_id, question_id, uid AS
+SELECT * FROM ${tableRef(config, "fact_attempt_question_results_all")}
+WHERE grade = @targetGrade
+`,
+    { targetGrade: grade },
+  );
   const queries = [
-    buildFactAttemptsSql(config),
-    buildFactAttemptQuestionResultsSql(config),
     buildAggUnitDailySql(config),
     buildAggQuestionDailySql(config),
     buildAggQuestionPairCurrentSql(config),
@@ -599,6 +673,7 @@ async function fetchUnitMetadata(): Promise<Map<string, UnitMetadata>> {
           unitTitle: unitData.title || unitDoc.id,
           subject: unitData.subject || "数学",
           category: unitData.category || "\u305d\u306e\u4ed6",
+          grade: normalizeUnitGrade(unitData.grade, 1),
           questions,
         });
       })
@@ -608,9 +683,16 @@ async function fetchUnitMetadata(): Promise<Map<string, UnitMetadata>> {
   return metadata;
 }
 
-async function fetchUserNames(): Promise<Map<string, string>> {
-  const usersSnapshot = await db.collection("users").select("displayName", "name", "email").get();
+async function fetchUsersForAnalytics(): Promise<{
+  names: Map<string, string>;
+  teacherUids: Set<string>;
+}> {
+  const usersSnapshot = await db
+    .collection("users")
+    .select("displayName", "name", "email", "roleCategory", "entryYearCode", "cohortYear", "roleCategoryOverridden")
+    .get();
   const names = new Map<string, string>();
+  const teacherUids = new Set<string>();
 
   for (const userDoc of usersSnapshot.docs) {
     const data = userDoc.data() as any;
@@ -618,9 +700,13 @@ async function fetchUserNames(): Promise<Map<string, string>> {
       userDoc.id,
       data.displayName || data.name || data.email || "ユーザー"
     );
+    const profile = resolveEffectiveAcademicProfile(data, data.email);
+    if (profile.roleCategory === "teacher") {
+      teacherUids.add(userDoc.id);
+    }
   }
 
-  return names;
+  return { names, teacherUids };
 }
 
 async function backfillAnalyticsEventsInternal(options?: {
@@ -634,7 +720,10 @@ async function backfillAnalyticsEventsInternal(options?: {
   const dryRun = options?.dryRun === true;
   const cursor = options?.cursor;
 
-  const unitMetadata = await fetchUnitMetadata();
+  const [unitMetadata, userDirectory] = await Promise.all([
+    fetchUnitMetadata(),
+    fetchUsersForAnalytics(),
+  ]);
   let query: FirebaseFirestore.Query = db
     .collectionGroup("attempts")
     .orderBy(admin.firestore.FieldPath.documentId())
@@ -695,6 +784,16 @@ async function backfillAnalyticsEventsInternal(options?: {
       continue;
     }
 
+    if (
+      attemptData.type === "written"
+      || attemptData.isReviewGrade === true
+      || attemptData.roleCategory === "teacher"
+      || userDirectory.teacherUids.has(uid)
+    ) {
+      skippedInvalid += 1;
+      continue;
+    }
+
     const rawDetails = Array.isArray(attemptData.details) ? attemptData.details : [];
     const questionOrderMap = new Map(
       unitMeta.questions.map((question) => [question.questionId, question.questionOrder])
@@ -735,6 +834,8 @@ async function backfillAnalyticsEventsInternal(options?: {
       score: toFiniteNumber(attemptData.score),
       timeSec: toFiniteNumber(attemptData.time),
       xpGain: toFiniteNumber(attemptData.xpGain),
+      grade: normalizeUnitGrade(attemptData.grade ?? unitMeta.grade, 1),
+      academicYear: normalizeAcademicYear(attemptData.academicYear, DEFAULT_ACADEMIC_YEAR),
       questionResults,
     });
 
@@ -2473,7 +2574,8 @@ async function writeServingDocs(
     categories: any[];
     units: any[];
     trends: any;
-  }
+  },
+  publicReportRoot: string,
 ) {
   const root = config.servingRoot;
   let batch = db.batch();
@@ -2560,32 +2662,32 @@ async function writeServingDocs(
     }
   );
 
-  await setDoc(`${PUBLIC_REPORT_ROOT}/report_overview/current`, publicReportDocs.overview);
-  await setDoc(`${PUBLIC_REPORT_ROOT}/report_trends/current`, publicReportDocs.trends);
+  await setDoc(`${publicReportRoot}/report_overview/current`, publicReportDocs.overview);
+  await setDoc(`${publicReportRoot}/report_trends/current`, publicReportDocs.trends);
   await setDoc(
-    `${PUBLIC_REPORT_ROOT}/manifest/current`,
+    `${publicReportRoot}/manifest/current`,
     {
       generatedAt: admin.firestore.FieldValue.serverTimestamp(),
       version: 3,
-      reportOverviewPath: `${PUBLIC_REPORT_ROOT}/report_overview/current`,
-      reportCategoryCollection: `${PUBLIC_REPORT_ROOT}/report_categories`,
-      reportCategoryTrendCollection: `${PUBLIC_REPORT_ROOT}/report_category_trends`,
-      reportUnitCollection: `${PUBLIC_REPORT_ROOT}/report_units`,
-      reportTrendPath: `${PUBLIC_REPORT_ROOT}/report_trends/current`,
+      reportOverviewPath: `${publicReportRoot}/report_overview/current`,
+      reportCategoryCollection: `${publicReportRoot}/report_categories`,
+      reportCategoryTrendCollection: `${publicReportRoot}/report_category_trends`,
+      reportUnitCollection: `${publicReportRoot}/report_units`,
+      reportTrendPath: `${publicReportRoot}/report_trends/current`,
       thresholds: PUBLIC_REPORT_THRESHOLDS,
     }
   );
 
   for (const categoryReport of publicReportDocs.categories) {
-    await setDoc(`${PUBLIC_REPORT_ROOT}/report_categories/${categoryReport.categoryKey}`, categoryReport);
-    await setDoc(`${PUBLIC_REPORT_ROOT}/report_category_trends/${categoryReport.categoryKey}`, categoryReport.trends || {
+    await setDoc(`${publicReportRoot}/report_categories/${categoryReport.categoryKey}`, categoryReport);
+    await setDoc(`${publicReportRoot}/report_category_trends/${categoryReport.categoryKey}`, categoryReport.trends || {
       generatedAt: admin.firestore.FieldValue.serverTimestamp(),
       days: [],
     });
   }
 
   for (const unitReport of publicReportDocs.units) {
-    await setDoc(`${PUBLIC_REPORT_ROOT}/report_units/${unitReport.unitId}`, unitReport);
+    await setDoc(`${publicReportRoot}/report_units/${unitReport.unitId}`, unitReport);
   }
 
   await commitBatch();
@@ -2595,37 +2697,61 @@ async function runAnalyticsAggregationInternal() {
   const config = getAnalyticsConfig();
   const bigquery = new BigQuery({ projectId: config.projectId });
 
-  await buildDerivedTables(bigquery, config);
-
-  const [unitMetadata, userNames] = await Promise.all([
+  const [unitMetadata, userDirectory] = await Promise.all([
     fetchUnitMetadata(),
-    fetchUserNames(),
+    fetchUsersForAnalytics(),
   ]);
+  const userNames = userDirectory.names;
+  const teacherUids = Array.from(userDirectory.teacherUids);
 
-  const [overviewDoc, scopedOverviewDocs, unitSummaries, questionAnalysisDocs, correlationDocs, unitRankingDocs, publicReportDocs] = await Promise.all([
-    buildOverviewDoc(bigquery, config, userNames, unitMetadata),
-    buildScopedOverviewDocs(bigquery, config, userNames, unitMetadata),
-    buildUnitSummaries(bigquery, config, unitMetadata),
-    buildQuestionAnalysisDocs(bigquery, config, unitMetadata),
-    buildCorrelationDocs(bigquery, config, unitMetadata),
-    buildUnitRankingDocs(bigquery, config, userNames),
-    buildPublicReportDocs(bigquery, config, unitMetadata),
-  ]);
+  await buildAllFactTables(bigquery, config, teacherUids);
 
-  await writeServingDocs(
-    config,
-    overviewDoc,
-    scopedOverviewDocs,
-    unitSummaries,
-    questionAnalysisDocs,
-    correlationDocs,
-    unitRankingDocs,
-    publicReportDocs
-  );
+  const activeGrades = Array.from(
+    new Set<number>([1, ...Array.from(unitMetadata.values()).map((u) => u.grade)]),
+  ).sort((a, b) => a - b);
+
+  let totalUnits = 0;
+  for (const grade of activeGrades) {
+    const servingDocId = analyticsServingDocId(grade);
+    const gradeConfig: AnalyticsConfig = {
+      ...config,
+      servingRoot: `analytics_serving/${servingDocId}`,
+    };
+    const publicReportRoot = `${PUBLIC_REPORT_ROOT_BASE}/${servingDocId}`;
+    const gradeUnitMetadata = new Map(
+      Array.from(unitMetadata.entries()).filter(([, meta]) => meta.grade === grade),
+    );
+
+    await buildDerivedTablesForGrade(bigquery, gradeConfig, grade);
+
+    const [overviewDoc, scopedOverviewDocs, unitSummaries, questionAnalysisDocs, correlationDocs, unitRankingDocs, publicReportDocs] = await Promise.all([
+      buildOverviewDoc(bigquery, gradeConfig, userNames, gradeUnitMetadata),
+      buildScopedOverviewDocs(bigquery, gradeConfig, userNames, gradeUnitMetadata),
+      buildUnitSummaries(bigquery, gradeConfig, gradeUnitMetadata),
+      buildQuestionAnalysisDocs(bigquery, gradeConfig, gradeUnitMetadata),
+      buildCorrelationDocs(bigquery, gradeConfig, gradeUnitMetadata),
+      buildUnitRankingDocs(bigquery, gradeConfig, userNames),
+      buildPublicReportDocs(bigquery, gradeConfig, gradeUnitMetadata),
+    ]);
+
+    await writeServingDocs(
+      gradeConfig,
+      overviewDoc,
+      scopedOverviewDocs,
+      unitSummaries,
+      questionAnalysisDocs,
+      correlationDocs,
+      unitRankingDocs,
+      publicReportDocs,
+      publicReportRoot,
+    );
+    totalUnits += unitSummaries.length;
+  }
 
   return {
     ok: true,
-    unitCount: unitSummaries.length,
+    grades: activeGrades,
+    unitCount: totalUnits,
     root: config.servingRoot,
   };
 }

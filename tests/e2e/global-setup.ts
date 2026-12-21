@@ -97,6 +97,10 @@ async function globalSetup(config: FullConfig) {
     console.log('Seeding emulator with test unit and ranking data...');
 
     try {
+      await patchDoc(projectId, 'config', 'academic', {
+        currentAcademicYear: { integerValue: 2026 },
+      });
+
       // =====================================================================
       // 1. 1問ユニット（既存テストとの互換 + 復習モードテスト用）
       // =====================================================================
@@ -105,6 +109,7 @@ async function globalSetup(config: FullConfig) {
         title: { stringValue: 'テスト単元' },
         category: { stringValue: '1.正の数と負の数' },
         subject: { stringValue: '数学' },
+        grade: { integerValue: 1 },
         questions: {
           arrayValue: {
             values: [
@@ -132,6 +137,7 @@ async function globalSetup(config: FullConfig) {
         title: { stringValue: 'テスト単元2' },
         category: { stringValue: '1.正の数と負の数' },
         subject: { stringValue: '数学' },
+        grade: { integerValue: 1 },
         questions: {
           arrayValue: {
             values: [
@@ -160,6 +166,7 @@ async function globalSetup(config: FullConfig) {
         title: { stringValue: 'テスト複数問題単元' },
         category: { stringValue: '1.正の数と負の数' },
         subject: { stringValue: '数学' },
+        grade: { integerValue: 1 },
         questions: {
           arrayValue: {
             values: [
@@ -251,10 +258,10 @@ async function globalSetup(config: FullConfig) {
       });
 
       // =====================================================================
-      // 5. シードユーザーの leaderboards/overall エントリ
+      // 5. シードユーザーの leaderboards/overall_g1 エントリ
       //    テストユーザーのドリル完了後に "You" バッジを確認するためのベースデータ
       // =====================================================================
-      await patchDoc(projectId, 'leaderboards', 'overall', {
+      await patchDoc(projectId, 'leaderboards', 'overall_g1', {
         rankings: {
           arrayValue: {
             values: [

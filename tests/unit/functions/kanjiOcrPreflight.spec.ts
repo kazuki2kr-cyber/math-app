@@ -131,6 +131,7 @@ it('updates maxScore only on full standard sessions and preserves existing maxSc
     },
   };
   let savedUserUpdate: Record<string, any> | null = null;
+  let savedLeaderboardPath: string | null = null;
   let markerState: Record<string, any> | null = null;
 
   const recognize = jest.fn().mockResolvedValue([
@@ -171,13 +172,30 @@ it('updates maxScore only on full standard sessions and preserves existing maxSc
     },
   ]);
 
+  const userStates: Record<string, Record<string, any>> = {
+    'users/test': userState,
+    'users/student1': {
+      kanjiAccessGranted: true,
+      kanjiXp: 0,
+      kanjiUnitStats: {
+        'unit-1': {
+          maxScore: 40,
+          drillCount: 1,
+          wrongQuestionIds: ['q1'],
+        },
+      },
+    },
+  };
+
   const makeDocRef = (docPath: string) => ({
     path: docPath,
     get: async () => {
-      if (docPath.startsWith('users/')) return { exists: true, data: () => userState };
-      if (docPath === 'units/unit-1') return { exists: true, data: () => ({ subject: 'kanji', questions: tenQuestions }) };
+      if (docPath.startsWith('users/')) return { exists: Boolean(userStates[docPath]), data: () => userStates[docPath] || {} };
+      if (docPath === 'units/unit-1') return { exists: true, data: () => ({ subject: 'kanji', grade: 1, questions: tenQuestions }) };
+      if (docPath === 'units/unit-g2') return { exists: true, data: () => ({ subject: 'kanji', grade: 2, questions: tenQuestions }) };
+      if (docPath === 'config/academic') return { exists: true, data: () => ({ currentAcademicYear: 2026 }) };
       if (docPath.startsWith('kanji_ocr_attempts/')) return { exists: Boolean(markerState), data: () => markerState };
-      if (docPath === 'leaderboards/kanji') return { exists: true, data: () => ({ rankings: [] }) };
+      if (docPath === 'leaderboards/kanji_g1') return { exists: true, data: () => ({ rankings: [] }) };
       return { exists: false, data: () => ({}) };
     },
   });
@@ -189,6 +207,9 @@ it('updates maxScore only on full standard sessions and preserves existing maxSc
         markerState = data;
       } else if (ref.path.startsWith('users/')) {
         savedUserUpdate = data;
+        userStates[ref.path] = { ...(userStates[ref.path] || {}), ...data };
+      } else if (ref.path.startsWith('leaderboards/')) {
+        savedLeaderboardPath = ref.path;
       }
     }),
     delete: jest.fn(),
@@ -238,6 +259,34 @@ it('updates maxScore only on full standard sessions and preserves existing maxSc
         { auth: { uid: 'test', token: { appAccess: true, name: 'Test User' } } }
       )
     ).rejects.toMatchObject({ code: 'invalid-argument' });
+
+    // 3. Student (g26) writes to grade-scoped leaderboard leaderboards/kanji_g1
+    savedLeaderboardPath = null;
+    markerState = null;
+    await recognizeKanjiBatch.run(
+      {
+        attemptId: 'student_grade1_000001',
+        unitId: 'unit-1',
+        composedImageBase64: 'ZmFrZQ==',
+        questionIds: ['q1'],
+      },
+      { auth: { uid: 'student1', token: { appAccess: true, email: 'g26student@shibaurafzk.com', name: 'Student One' } } }
+    );
+    expect(savedLeaderboardPath).toBe('leaderboards/kanji_g1');
+
+    // 4. Student (g26 = grade 1) cannot submit a grade 2 kanji unit
+    markerState = null;
+    await expect(
+      recognizeKanjiBatch.run(
+        {
+          attemptId: 'student_cross_0000001',
+          unitId: 'unit-g2',
+          composedImageBase64: 'ZmFrZQ==',
+          questionIds: ['q1'],
+        },
+        { auth: { uid: 'student1', token: { appAccess: true, email: 'g26student@shibaurafzk.com', name: 'Student One' } } }
+      )
+    ).rejects.toMatchObject({ code: 'permission-denied' });
   } finally {
     jest.dontMock(adminModule);
     jest.dontMock(visionModule);

@@ -7,15 +7,17 @@ import { Loader2, Trash2 } from 'lucide-react';
 import { db } from '@/lib/firebase';
 import { doc, deleteDoc, collection, getDocs, writeBatch } from 'firebase/firestore';
 import { KanjiQuestionText } from '@/components/KanjiQuestionText';
+import { formatGradeLabel, normalizeUnitGrade } from '@/lib/academicGrade';
 
 interface KanjiUnitsTabProps {
   units: any[];
   loading: boolean;
+  selectedGrade?: number;
   refreshUnits: () => void;
   setMessage: (v: string) => void;
 }
 
-export default function KanjiUnitsTab({ units, loading, refreshUnits, setMessage }: KanjiUnitsTabProps) {
+export default function KanjiUnitsTab({ units, loading, selectedGrade = 1, refreshUnits, setMessage }: KanjiUnitsTabProps) {
 
   const handleDeleteUnit = async (unitId: string) => {
     if (!window.confirm('この漢字単元と、そこに紐づく問題をすべて削除しますか？\n（※回答データには影響しませんが、プレイできなくなります）')) return;
@@ -38,7 +40,10 @@ export default function KanjiUnitsTab({ units, loading, refreshUnits, setMessage
     }
   };
 
-  const kanjiUnits = units.filter(u => u.subject === 'kanji' || u.subject === '漢字');
+  const kanjiUnits = units.filter(
+    u => (u.subject === 'kanji' || u.subject === '漢字')
+      && normalizeUnitGrade(u.grade, 1) === selectedGrade,
+  );
 
   return (
     <Card className="border-t-4 border-t-orange-500 shadow-sm mt-4 font-serif">
@@ -65,7 +70,10 @@ export default function KanjiUnitsTab({ units, loading, refreshUnits, setMessage
                 <div key={unit.id} className="border border-orange-100 p-4 rounded-xl hover:bg-orange-50/50 transition-colors">
                   <div className="flex justify-between items-start mb-2">
                     <div>
-                      <h3 className="font-bold text-orange-950 text-lg">
+                      <h3 className="font-bold text-orange-950 text-lg flex items-center gap-2">
+                        <span className="rounded bg-emerald-100 px-2 py-0.5 text-xs font-bold text-emerald-800 font-sans">
+                          {formatGradeLabel(normalizeUnitGrade(unit.grade, 1))}
+                        </span>
                         {unit.title}
                       </h3>
                       <p className="text-xs text-orange-900/50 font-mono mt-1">ID: {unit.id}</p>

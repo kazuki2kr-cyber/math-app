@@ -9,7 +9,14 @@ import { collection, getDocs, doc, getDoc } from 'firebase/firestore';
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardHeader, CardTitle, CardContent, CardFooter } from '@/components/ui/card';
-import { getKanjiSeasonBadges, KANJI_SEASONS, KanjiSeasonArchive } from '@/lib/kanjiSeasons';
+import { getKanjiSeasonArchiveDocId, getKanjiSeasonBadges, KANJI_SEASONS, KanjiSeasonArchive } from '@/lib/kanjiSeasons';
+import {
+  formatGradeLabel,
+  JUNIOR_HIGH_GRADES,
+  kanjiLeaderboardDocId,
+  normalizeUnitGrade,
+  TEACHER_PREVIEW_GRADE_STORAGE_KEY,
+} from '@/lib/academicGrade';
 import { ThemeSettingsButton } from '@/components/ThemeSettingsButton';
 
 interface Unit {
@@ -19,10 +26,13 @@ interface Unit {
   totalQuestions?: number;
   category?: string;
   subject?: string;
+  grade?: number;
 }
 
 export default function KanjiDashboard() {
-  const { user, logout } = useAuth();
+  const { user, studentGrade, isTeacher, logout } = useAuth();
+  const [teacherPreviewGrade, setTeacherPreviewGrade] = useState<number>(1);
+  const effectiveGrade = isTeacher ? teacherPreviewGrade : normalizeUnitGrade(studentGrade ?? 1, 1);
   const [units, setUnits] = useState<Unit[]>([]);
   const [loading, setLoading] = useState(true);
   const [userData, setUserData] = useState<any>(null);
@@ -32,6 +42,23 @@ export default function KanjiDashboard() {
   const [rankingLoading, setRankingLoading] = useState(false);
   const [showRanking, setShowRanking] = useState(false);
   const router = useRouter();
+
+  useEffect(() => {
+    if (!isTeacher || typeof window === 'undefined') return;
+    const saved = Number(sessionStorage.getItem(TEACHER_PREVIEW_GRADE_STORAGE_KEY));
+    if (Number.isInteger(saved) && saved >= 1 && saved <= 6) {
+      setTeacherPreviewGrade(saved);
+    }
+  }, [isTeacher]);
+
+  const handleTeacherPreviewGradeChange = (nextGrade: number) => {
+    setTeacherPreviewGrade(nextGrade);
+    setShowRanking(false);
+    setOverallRanking([]);
+    if (typeof window !== 'undefined') {
+      sessionStorage.setItem(TEACHER_PREVIEW_GRADE_STORAGE_KEY, String(nextGrade));
+    }
+  };
 
   useEffect(() => {
     async function fetchData() {
@@ -44,7 +71,7 @@ export default function KanjiDashboard() {
         }
 
         const archiveSnapshots = await Promise.all(
-          KANJI_SEASONS.map((season) => getDoc(doc(db, 'leaderboards', season.archiveDocumentId)))
+          KANJI_SEASONS.map((season) => getDoc(doc(db, 'leaderboards', getKanjiSeasonArchiveDocId(season, effectiveGrade))))
         );
         const archives = archiveSnapshots
           .map((snapshot, index) => {
@@ -68,8 +95,11 @@ export default function KanjiDashboard() {
 
         const unitsSnap = await getDocs(collection(db, 'units'));
         const allUnits = unitsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Unit));
-        // subject が kanji のものだけを抽出
-        const kanjiUnits = allUnits.filter(u => u.subject === 'kanji' || u.subject === '漢字');
+        // subject が kanji かつ対象学年のものだけを抽出
+        const kanjiUnits = allUnits.filter(
+          u => (u.subject === 'kanji' || u.subject === '漢字')
+            && normalizeUnitGrade(u.grade, 1) === effectiveGrade,
+        );
 
         kanjiUnits.sort((a, b) => a.title.localeCompare(b.title, 'ja', { numeric: true }));
 
@@ -82,7 +112,7 @@ export default function KanjiDashboard() {
     }
 
     fetchData();
-  }, [user]);
+  }, [user, effectiveGrade]);
 
   const startDrill = (unitId: string, mode?: string) => {
     let url = `/yamato/drill/${unitId}`;
@@ -93,7 +123,7 @@ export default function KanjiDashboard() {
   const loadRanking = async () => {
     setRankingLoading(true);
     try {
-      const lbDoc = await getDoc(doc(db, 'leaderboards', 'kanji'));
+      const lbDoc = await getDoc(doc(db, 'leaderboards', kanjiLeaderboardDocId(effectiveGrade)));
       if (lbDoc.exists() && lbDoc.data().rankings) {
         setOverallRanking(lbDoc.data().rankings.slice(0, 10)); // Top 10 limited
       }
@@ -157,13 +187,44 @@ export default function KanjiDashboard() {
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            {isTeacher && (
+              <div className="lg:col-span-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-purple-200 bg-purple-50/80 px-5 py-3 shadow-sm font-sans">
+                <div className="text-sm font-bold text-purple-900">
+                  教員プレビューモード（生徒ランキングには集計されません）
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-purple-800">表示学年:</span>
+                  {JUNIOR_HIGH_GRADES.map((g) => (
+                    <Button
+                      key={g}
+                      type="button"
+                      size="sm"
+                      variant={teacherPreviewGrade === g ? 'default' : 'outline'}
+                      onClick={() => handleTeacherPreviewGradeChange(g)}
+                      className={
+                        teacherPreviewGrade === g
+                          ? 'bg-purple-700 hover:bg-purple-800 text-white font-bold'
+                          : 'border-purple-200 bg-white text-purple-800 font-bold'
+                      }
+                    >
+                      {formatGradeLabel(g)}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            )}
             {/* Units List */}
             <div className="lg:col-span-2 space-y-6">
               <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-orange-900/10 shadow-sm">
                 <div className="flex items-center gap-3">
                   <BookOpen className="w-8 h-8 text-orange-900 flex-shrink-0" />
                   <div>
-                    <h2 className="text-xl md:text-2xl font-black text-orange-950 tracking-tight">漢字ドリル一覧</h2>
+                    <h2 className="text-xl md:text-2xl font-black text-orange-950 tracking-tight flex items-center gap-2">
+                      漢字ドリル一覧
+                      <span className="rounded-full bg-orange-100 px-2.5 py-0.5 text-xs font-bold text-orange-900 font-sans">
+                        {formatGradeLabel(effectiveGrade)}
+                      </span>
+                    </h2>
                     <p className="text-[11px] md:text-xs text-orange-900/60 font-medium tracking-wider">筆順と形を意識して書こう</p>
                   </div>
                 </div>

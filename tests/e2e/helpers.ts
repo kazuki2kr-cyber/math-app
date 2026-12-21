@@ -1,7 +1,7 @@
 import { Page } from '@playwright/test';
 
 /**
- * エミュレータテストユーザー (test@shibaurafzk.com) でログインし、
+ * エミュレータテストユーザー (g26test@shibaurafzk.com) でログインし、
  * ダッシュボードに遷移するまで待機する。
  * 利用規約モーダルが表示された場合は自動で同意する。
  */

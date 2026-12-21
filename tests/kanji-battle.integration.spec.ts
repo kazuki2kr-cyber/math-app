@@ -36,13 +36,14 @@ beforeAll(async () => {
   for (let i = 0; i < 6; i++) {
     const response = await fetch('http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake-key', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: `kanji-${randomUUID()}@shibaurafzk.com`, password: 'emulator-only-password', returnSecureToken: true }),
+      body: JSON.stringify({ email: `g26kanji-${randomUUID()}@shibaurafzk.com`, password: 'emulator-only-password', returnSecureToken: true }),
     });
     const data = await response.json();
     actors.push({ uid: data.localId, token: data.idToken });
-    await firestore.doc(`users/${data.localId}`).set({ kanjiAccessGranted: true, displayName: '対戦テスト' + i });
+    await firestore.doc(`users/${data.localId}`).set({ kanjiAccessGranted: true, displayName: '対戦テスト' + i, roleCategory: 'student', entryYearCode: 26, cohortYear: 2026 });
   }
-  await firestore.doc('units/kanji-integration').set({ subject: 'kanji', title: '漢字テスト', totalQuestions: 10,
+  await firestore.doc('config/academic').set({ currentAcademicYear: 2026 });
+  await firestore.doc('units/kanji-integration').set({ subject: 'kanji', grade: 1, title: '漢字テスト', totalQuestions: 10,
     questions: Array.from({ length: 10 }, (_, i) => ({ id: 'q' + i, question_text: '「やま」を漢字で書く', answer: '山', order: i })),
   });
 });
@@ -131,4 +132,33 @@ test('ready is not membership, starting and leaving race safely; presence only p
   await assertFails(hostDb.ref(`kanjiBattleRooms/${roomId}/presence/${actors[0].uid}/tab`).set({ connected: true, at: Date.now() + 60000 }));
   await call('leaveKanjiBattleRoom', 0, { roomId });
   expect((await rr.get()).val().status).toBe('cancelled');
+});
+
+test('room carries grade 1 and rejects a grade 2 student joining', async () => {
+  const { roomId } = await create();
+  const roomData = (await database.ref(`kanjiBattleRooms/${roomId}`).get()).val();
+  expect(roomData.grade).toBe(1);
+
+  const response = await fetch('http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake-key', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: `g25kanji-${randomUUID()}@shibaurafzk.com`, password: 'emulator-only-password', returnSecureToken: true }),
+  });
+  const data = await response.json();
+  await firestore.doc(`users/${data.localId}`).set({
+    kanjiAccessGranted: true,
+    displayName: '中2テスト',
+    roleCategory: 'student',
+    entryYearCode: 25,
+    cohortYear: 2025,
+  });
+
+  const res = await fetch(`http://127.0.0.1:5001/${projectId}/us-central1/joinKanjiBattleRoom`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${data.idToken}` },
+    body: JSON.stringify({ data: { roomId } }),
+  });
+  const body = await res.json();
+  expect(body.error?.message || '').toContain('他の学年');
+
+  await call('leaveKanjiBattleRoom', 0, { roomId });
 });
